@@ -516,6 +516,34 @@ class Topo:
         return self._bbox
 
 
+def sketch_curve_points(d, n=48):
+    """Points along a Shapr3D sketch curve (SketchCurves JSON), start to end, sketch coords."""
+    t = d.get("type")
+    if t == 0:
+        a, b = (d["start"]["x"], d["start"]["y"]), (d["end"]["x"], d["end"]["y"])
+        return [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
+    if "center" in d and "start" in d and "end" in d:
+        c = (d["center"]["x"], d["center"]["y"])
+        r = math.hypot(d["start"]["x"] - c[0], d["start"]["y"] - c[1])
+        a0 = math.atan2(d["start"]["y"] - c[1], d["start"]["x"] - c[0])
+        a1 = math.atan2(d["end"]["y"] - c[1], d["end"]["x"] - c[0])
+        if d.get("isClockwise"):
+            while a1 >= a0:
+                a1 -= 2 * math.pi
+        else:
+            while a1 <= a0:
+                a1 += 2 * math.pi
+        return [(c[0] + r * math.cos(a0 + (a1 - a0) * k / n), c[1] + r * math.sin(a0 + (a1 - a0) * k / n))
+                for k in range(n + 1)]
+    if "center" in d and "radius" in d:
+        c, r = (d["center"]["x"], d["center"]["y"]), d["radius"]
+        return [(c[0] + r * math.cos(2 * math.pi * k / (2 * n)), c[1] + r * math.sin(2 * math.pi * k / (2 * n)))
+                for k in range(2 * n)]
+    if d.get("controlPoints"):
+        return [(q["x"], q["y"]) for q in d["controlPoints"]]
+    return None
+
+
 def topo_points(topo):
     """Vertex positions of a partition, and sampled points along its curved edges."""
     pts = [p for p in (topo.vpos(v) for v in topo.vertices.values()) if p]
@@ -741,7 +769,8 @@ class Resolver:
         sources in other partitions by k, an index into the partitions this call writes (its
         entries, in order), continued by those earlier calls of the same feature wrote and
         then by the bodies the feature takes as input (a mirror or pattern copies a body it
-        does not change, so that body has no entry)."""
+        does not change, so that body has no entry). A name does not follow onto such a copy:
+        Shapr3D names the copy afresh."""
         cur = {(pid, tag)}
         for i in range(start_call + 1, t):
             c = self.calls[i]
@@ -768,6 +797,10 @@ class Resolver:
                         if 0 <= k < len(others):
                             srcs |= {(others[k], o) for o in olds}
                     hit = srcs & cur
+                    if hit and all(h[0] != P and h[0] not in written for h in hit):
+                        # a copy of a body the call leaves alone (mirror, pattern, copying
+                        # move): the copy gets names of its own, the original keeps these
+                        continue
                     if hit:
                         nxt -= {h for h in hit if h[0] == P or h[0] in deleted}
                         nxt.add((P, new))
@@ -791,14 +824,54 @@ class Resolver:
                 for q, *_ in cc.entries:
                     if q not in out:
                         out.append(q)
+        ins = []
         for prm in f.params[:2]:
             if not prm or prm[0] not in (7, 9):
                 continue
             for n in (tv_names(prm) if prm[0] == 9 else [tv_name(prm)]):
                 for q, tg in sorted(self.resolve(n, i)):
-                    if tg == 0 and q not in out:
-                        out.append(q)
-        return out
+                    if tg == 0 and q not in out and q not in ins:
+                        ins.append(q)
+        return out + (self.input_order(i, len(out), ins) if len(ins) > 1 else ins)
+
+    def input_order(self, i, base, ins):
+        """The order a call's mappings number its input bodies in. It is not the order of the
+        parameters (the sample files show descending partition ids, and other orders), so it is
+        read from the mappings: each input position goes to the body whose entities have the same
+        kind and surface type as the ones mapped from it. Descending ids settle ties."""
+        def kind(t, x):
+            if t is None:
+                return None
+            if x in t.faces:
+                sf = t.surface(t.faces[x])
+                return ("F", sf.name if sf else None)
+            return ("E",) if x in t.edges else ("V",) if x in t.vertices else None
+        topo = {pid: self.topo_at(pid, i) for pid in ins}
+        score = collections.defaultdict(collections.Counter)
+        for pid2, _b, _a, _tags, _names, mapping in self.calls[i].entries:
+            after = self.topo_after(i, pid2)
+            for ent in mapping or []:
+                if not isinstance(ent, list) or len(ent) < 3 or not ent[0]:
+                    continue
+                kn = kind(after, ent[0])
+                if kn is None:
+                    continue
+                for k, olds in ent[2] or []:
+                    j = k - base
+                    if 0 <= j < len(ins):
+                        for pid in ins:
+                            if all(kind(topo[pid], o) == kn for o in olds):
+                                score[j][pid] += 1
+        desc = sorted(ins, reverse=True)
+        pairs = sorted(((-score[j][pid], 0 if desc[j] == pid else 1, j, pid)
+                        for j in range(len(ins)) for pid in ins if score[j][pid]))
+        order, used = [None] * len(ins), set()
+        for _s, _t, j, pid in pairs:
+            if order[j] is None and pid not in used:
+                order[j] = pid
+                used.add(pid)
+        rest = [pid for pid in desc if pid not in used]
+        return [x if x is not None else rest.pop(0) for x in order]
 
     def resolve(self, name, t, depth=0):
         """Name -> set of (partition, Parasolid node_id) just before global call t."""
@@ -810,6 +883,57 @@ class Resolver:
             cache[key] = frozenset(self._resolve(name, t, depth))
         return set(cache[key])
 
+    def source_sig(self, j):
+        """What a generated name was made from, as curve tokens: the curves of each source
+        fin (a side face) or region (a cap)."""
+        out = set()
+        for n in j.get("sourceTopologyNames", []) or []:
+            ty, jj = self.names.get(n, (None, {}))
+            if ty == 4:
+                for oe in (jj.get("fin") or {}).get("originalEdgesWithSense", []):
+                    out.add(("fin", oe.get("originalEdgeOrCurve")))
+            elif ty == 3:
+                for fins in [jj.get("fins", [])] + [lp if isinstance(lp, list) else [lp]
+                                                    for lp in jj.get("finsOfInnerLoops", [])]:
+                    for fin in fins:
+                        for oe in fin.get("originalEdgesWithSense", []):
+                            out.add(("reg", oe.get("originalEdgeOrCurve")))
+            else:
+                out.add(("name", n))
+        return out
+
+    def stand_in(self, name):
+        """A generated name that was never written (the feature was evaluated again since, and
+        the name comes from the earlier run) -> the name the same feature gives now to the face
+        made from the same curves, or None."""
+        cache = self.__dict__.setdefault("_stand_in", {})
+        if name in cache:
+            return cache[name]
+        idx = self.__dict__.get("_gen_index")
+        if idx is None:
+            idx = self._gen_index = collections.defaultdict(list)
+            for n, (ty, j) in self.names.items():
+                if ty == 0 and isinstance(j.get("callKey"), dict):
+                    ck = j["callKey"]
+                    idx[(ck.get("nodeID"), tuple(ck.get("entropy") or []), j.get("qualifier"))].append(n)
+        _ty, j = self.names[name]
+        ck = j.get("callKey") or {}
+        key = (ck.get("nodeID"), tuple(ck.get("entropy") or []), j.get("qualifier"))
+        sig = self.source_sig(j)
+        best = None
+        for n2 in idx.get(key, []):
+            if n2 == name or not self.origin.get(n2):
+                continue
+            sig2 = self.source_sig(self.names[n2][1])
+            common = len(sig & sig2)
+            if not common:
+                continue
+            score = common / len(sig | sig2)
+            if best is None or score > best[0]:
+                best = (score, n2)
+        cache[name] = best[1] if best else None
+        return cache[name]
+
     def _resolve(self, name, t, depth=0):
         if depth > 40 or name not in self.names:
             return set()
@@ -820,6 +944,10 @@ class Resolver:
             for i, pid, tag in self.origin.get(name, []):
                 if i < t:
                     out |= self.track(i, pid, tag, t)
+            if not self.origin.get(name):
+                alt = self.stand_in(name)
+                if alt is not None:
+                    out |= r(alt)
             return out
         if ty in (5, 6):
             out = set()

@@ -347,9 +347,23 @@ Payload of a solid-producing call: `[[sketchFrames…], [[partitionID, result]],
   same feature and then by the feature's input bodies that the call reads
   without changing (an Extrude's join takes the tool's faces with `k = 0`, the
   tool partition's entry; a Mirror copy's faces come from `k = 1`, the mirrored
-  body, which has no entry in the call). A source in a partition that survives unchanged
-  is copied, not moved. [verified on Mirror, Subtract and Union in Shapr3D's
-  own sample models]
+  body, which has no entry in the call). When a call reads several input bodies,
+  they are not numbered in parameter order: in the Drone sample they run in
+  descending partition ID, in the Dashboard sample in no order we can derive, so
+  the converter matches each `k` to the input whose entities have the same kind
+  and surface type. A source in a partition the call leaves unchanged is
+  *copied*: the copy (a mirror or pattern instance) gets names of its own (the
+  entry's created names), and existing names stay with the original only.
+  [verified on Mirror, Subtract and Union in Shapr3D's own sample models]
+
+- **Stale generated names.** A feature that is evaluated again (its sketch was
+  edited) mints new generated names; references made before still use the old
+  ones, which then have no `PersistedCalls` entry. Such a name is matched to the
+  current name with the same `callKey` and qualifier whose `sourceTopologyNames`
+  are made from the same sketch curves.
+- **Body edges in sketch regions.** A region (type 3) may name a body edge (type 7)
+  among its fins: Shapr3D cuts a sketch's regions with model edges that lie in
+  the sketch plane.
 
 For an importer this table is optional; it is what lets Shapr3D re-attach names
 to geometry without a full regeneration.
