@@ -610,6 +610,14 @@ def sketch_curve_points(d, n=48):
                 for k in range(2 * n)]
     if d.get("controlPoints"):
         return [(q["x"], q["y"]) for q in d["controlPoints"]]
+    if d.get("interpolatingPoints"):        # a fit-point spline: it runs through them
+        return [(q["x"], q["y"]) for q in d["interpolatingPoints"]]
+    if t == 5 and "direction" in d:          # a whole ellipse
+        c, u = (d["center"]["x"], d["center"]["y"]), (d["direction"]["x"], d["direction"]["y"])
+        a, b = d["majorRadius"], d["minorRadius"]
+        return [(c[0] + a * math.cos(w) * u[0] - b * math.sin(w) * u[1],
+                 c[1] + a * math.cos(w) * u[1] + b * math.sin(w) * u[0])
+                for w in (2 * math.pi * k / (2 * n) for k in range(2 * n))]
     return None
 
 

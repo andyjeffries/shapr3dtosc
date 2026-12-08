@@ -14,6 +14,19 @@ from .core import *  # noqa: F401,F403
 LIBRARY_COLOURS = {132: "#CEB48A", 48: "#553D2F"}
 
 
+def fit_spline_as_bspline(d):
+    """Shapr3D's fit-point spline (curve type 4) also stores the B-spline it solved for: its
+    control points, knots and degree. Drawn as that B-spline it is exact; the fit points only
+    give its ends their point ids."""
+    cps = [dict(p) for p in d["controlPointPositions"]]
+    fit = d.get("interpolatingPoints") or []
+    if fit:
+        cps[0]["id"], cps[-1]["id"] = fit[0].get("id"), fit[-1].get("id")
+    out = {k: d[k] for k in ("knots", "multiplicities", "weights", "degree", "periodic") if k in d}
+    out.update(type=3, controlPoints=cps)
+    return out
+
+
 def benign_drop(err):
     """A dropped step that loses nothing: an edge SolidCraft had already projected into the sketch."""
     return "already projected into this sketch" in (err or "")
@@ -474,6 +487,8 @@ class Converter:
                 continue
             constr = cid in sk["construction"]
             ty = d.get("type")
+            if ty == 4 and d.get("controlPointPositions"):
+                d, ty = fit_spline_as_bspline(d), 3
             if ty == 0:
                 s, e = d["start"], d["end"]
                 a = pt_arg(s["id"], s["x"], s["y"])
@@ -542,6 +557,14 @@ class Converter:
                 claim(c["id"], f"{aid}.center")
                 claim(s["id"], f"{aid}.start")
                 claim(e["id"], f"{aid}.end")
+            elif ty == 5 and "center" in d and "direction" in d:
+                # a whole ellipse: its major axis runs along `direction`
+                c, u = d["center"], d["direction"]
+                r = d["majorRadius"]
+                steps.append(step("sketch.ellipse", {
+                    "center": pt_arg(c["id"], c["x"], c["y"]),
+                    "major": sc_pt(c["x"] + u["x"] * r, c["y"] + u["y"] * r),
+                    "minor_radius": clean(d["minorRadius"] * M2MM), "axes": False, "construction": constr}))
             else:
                 warn(f"{sk['name']}: curve {cid} of type {ty} is not converted yet")
 
@@ -700,6 +723,62 @@ class Converter:
                         out += [(pid, e, topo) for pid, _k, e, topo in self.R.entities(n, t, ("edge",))]
         return out
 
+    def shadow_steps(self, sk, other_id, cid):
+        """Steps drawing, in a sketch on `sk`'s plane, a line, arc or circle of the parallel sketch
+        `other_id` as it falls along that sketch's normal."""
+        other = self.sketches.get(other_id) or {}
+        d = (other.get("curves", {}).get(cid) or [{}])[0]
+        if abs(dot(other.get("N", (0, 0, 0)), sk["N"])) < 1 - 1e-6:
+            return []
+        p2 = lambda q: self.to_sc2(sk, self.s2w(other, q["x"], q["y"]))
+        flip = dot(other["N"], sk["N"]) < 0
+        if d.get("type") == 0:
+            return [step("sketch.line", {"points": [p2(d["start"]), p2(d["end"])], "connect": False,
+                                                "construction": False})]
+        if "center" in d and "radius" in d and "start" not in d:
+            return [step("sketch.circle.center", {"center": p2(d["center"]), "radius": clean(d["radius"] * M2MM),
+                                                  "connect": False, "construction": False})]
+        if "center" in d and "start" in d and "end" in d:
+            return [step("sketch.arc.center_point", {
+                "center": p2(d["center"]), "start": p2(d["start"]), "end": p2(d["end"]),
+                "clockwise": bool(d.get("isClockwise", False)) != flip, "connect": False, "construction": False})]
+        return []
+
+    def region_sections(self, region, t):
+        """What bounds a sketch region where the sketch plane cuts something (name type 17): a
+        model face, cut by the plane (`intersect`), or another sketch's curve (`project`)."""
+        _ty, j = self.R.names.get(region, (None, {}))
+        out = []
+        for fins in [j.get("fins", [])] + [lp if isinstance(lp, list) else [lp]
+                                           for lp in j.get("finsOfInnerLoops", [])]:
+            for fin in fins:
+                for oe in fin.get("originalEdgesWithSense", []):
+                    t2, j2 = self.R.names.get(oe.get("originalEdgeOrCurve"), (None, {}))
+                    if t2 != 17:
+                        continue
+                    for n in j2.get("sourceTopologyNames", []):
+                        t3, j3 = self.R.names.get(n, (None, {}))
+                        if t3 == 2:
+                            # a curve of another sketch, standing in for its extrusion along that
+                            # sketch's normal: in a parallel sketch, its projection
+                            other = self.sketch_of_curve(j3.get("curveID"))
+                            ref = (other or {}).get("curve_ref", {}).get(j3.get("curveID"))
+                            if other and other.get("done") and isinstance(ref, str) and ref not in ("x", "y"):
+                                out.append(("project", {"sketch": other["sc_name"], "curve": ref}))
+                            elif other:
+                                # that sketch is not in SolidCraft (yet): draw the curve's shadow
+                                out.append(("draw", (other["id"], j3["curveID"])))
+                            continue
+                        for pid, _k, node, topo in self.R.entities(n, t, ("face",)):
+                            q = topo.face_point(node)
+                            if q is None:
+                                continue
+                            ref = {"face": mm(q)}
+                            if pid in self.body:
+                                ref["body"] = self.body[pid]
+                            out.append(("intersect", ref))
+        return out
+
     def region_polys(self, sk, region, t=None):
         """A sketch region's loops as polygons in Shapr3D's sketch coordinates (outer first).
         Each piece of curve is sampled and trimmed where it meets the next, as a region often
@@ -717,6 +796,18 @@ class Converter:
                     t2, j2 = self.R.names.get(n, (None, {}))
                     d = sk["curves"].get(j2.get("curveID"), (None,))[0] if t2 == 2 else None
                     pts = sketch_curve_points(d) if d else None
+                    if not pts and t2 == 17:
+                        # where the plane cuts a curve of a parallel sketch: its shadow
+                        for n3 in j2.get("sourceTopologyNames", []):
+                            t3, j3 = self.R.names.get(n3, (None, {}))
+                            other = self.sketch_of_curve(j3.get("curveID")) if t3 == 2 else None
+                            if other and abs(dot(other["N"], sk["N"])) > 1 - 1e-6:
+                                d3 = other["curves"][j3["curveID"]][0]
+                                pts = [(dot(sub(q, sk["C"]), sk["U"]), dot(sub(q, sk["C"]), sk["V"]))
+                                       for q in (self.s2w(other, x, y) for x, y in sketch_curve_points(d3))]
+                                if is_ring(pts) and dot(other["N"], sk["N"]) < 0:
+                                    pts = pts[::-1]  # a section ring runs anticlockwise in this sketch
+                                break
                     if not pts and t2 != 2 and t is not None:
                         # an edge: which one, and its direction, are settled below (a name
                         # can stand for several pieces of one curve, each a fin of the loop)
@@ -735,6 +826,9 @@ class Converter:
                         # a curve deleted when the sketch was edited later: the neighbours
                         # are joined straight across instead
                         missing += 1
+                        continue
+                    if not pts and len(fin.get("originalEdgesWithSense", [])) > 1:
+                        # an edge lying along a curve of the same fin: the curve stands for it
                         continue
                     if not pts:
                         return None
@@ -1026,7 +1120,8 @@ class Converter:
         elif extent not in (0,):
             warn(f"{f.name}: extent type {extent} is not understood; using the distance")
         if draft:
-            params["taper"] = clean(math.degrees(draft), 9)
+            # Shapr3D's positive draft narrows the far end; SolidCraft's positive taper widens it
+            params["taper"] = clean(-math.degrees(draft), 9)
         params["operation"] = {0: "new", 1: "join", 2: "intersect", 3: "cut"}.get(mode, "new")
         if mode == 0:
             new = self.new_pids(f) or [tool_pid]
@@ -1075,7 +1170,12 @@ class Converter:
                          direction=fixed.get("direction")) for v in list(variants)]
         variants = [([], v) for v in variants]
         edges = [e for r in regions for e in self.region_edges(r, t)]
-        if edges and "sketch" in params:
+        sections = []
+        for r in regions:
+            for sec in self.region_sections(r, t):
+                if sec not in sections:
+                    sections.append(sec)
+        if (edges or sections) and "sketch" in params:
             # Shapr3D cut the regions with body edges lying in the sketch plane, which a
             # SolidCraft sketch does not: a sketch of its own for the profile, with the region's
             # curves and those edges projected into it
@@ -1092,6 +1192,9 @@ class Converter:
                             if isinstance(cid, str) and cid not in ("x", "y") and cid not in ids:
                                 ids.append(cid)
             refs = [{"sketch": sk["sc_name"], "curve": c} for c in ids]
+            refs += [ref for how, ref in sections if how == "project" and ref not in refs]
+            drawn = [d for how, ref in sections if how == "draw" for d in self.shadow_steps(sk, *ref)]
+            sections = [ref for how, ref in sections if how == "intersect"]
             for pid, e, topo in edges:
                 q = topo.edge_point(e)
                 ref = {"edge": mm(q)} if q is not None else None
@@ -1099,19 +1202,25 @@ class Converter:
                     ref["body"] = self.body[pid]
                 if ref and ref not in refs:
                     refs.append(ref)
-            if all(pts) and refs:
+            # Shapr3D's own point in each piece, when it names the pieces by one
+            own_picks = picks if len(picks) == len(regions) else None
+            if (own_picks or all(pts)) and (refs or sections or drawn):
                 o, x, y = sk["frame"]
                 own = f"{f.name} profile"
                 pre = [step("sketch.create", {"plane": {"origin": list(o), "x_dir": list(x), "y_dir": list(y)},
-                                              "name": own, "project_edges": False}),
-                       step("sketch.project", {"refs": refs, "construction": False}),
-                       step("sketch.finish", {})]
-                pv = dict(params, sketch=own, profiles=[{"point": self.to_sc2(sk, q)} for q in pts],
+                                              "name": own, "project_edges": False})]
+                if refs:
+                    pre.append(step("sketch.project", {"refs": refs, "construction": False}))
+                if sections:
+                    pre.append(step("sketch.intersect", {"refs": sections, "construction": False}))
+                pre += drawn
+                pre.append(step("sketch.finish", {}))
+                pv = dict(params, sketch=own, profiles=own_picks or [{"point": self.to_sc2(sk, q)} for q in pts],
                           exact_regions=True)
                 variants.append((pre, pv))
         if os.environ.get("SHAPR3DTOSC_DEBUG"):
             warn(f"{f.name}: {len(profiles)} profiles, loops {[bool(lp) for lp in loops]}, "
-                 f"picks {picks}, {len(edges)} edges")
+                 f"picks {picks}, {len(edges)} edges, sections {sections}")
         first_err, good, mark = None, None, self.sc.mark()
         for n_v, (pre, v) in enumerate(variants):
             v = {k: x for k, x in v.items() if x is not None}
@@ -2016,36 +2125,41 @@ class Converter:
         if "sketch" in tool:
             variants.append([step(x["command"], dict(x["params"], extend=False)) for x in steps])
         if "tool" in tool:
-            alt = self.sheet_split(f, tool["tool"], bodies, steps)
-            if alt:
-                variants.append(alt)
+            variants += self.sheet_split(f, tool["tool"], bodies, steps)
         self.try_variants(f, variants)
 
     def sheet_split(self, f, face, bodies, steps):
-        """The split steps cutting with a copy of the tool face, extended across the bodies as a
-        sheet. SolidCraft's own extension of a free-form face can stop short of the body."""
+        """Ways to split with a copy of the tool face, extended across the bodies as a sheet.
+        SolidCraft's own extension of a free-form face can stop short of the body. Parasolid
+        extends the face from its own edges, so the trimmed face is extended first (as itself,
+        then tangentially); a B-spline's whole surface, which can curl away from where that
+        runs, comes last. try_variants keeps the one matching Shapr3D's result."""
         name = f"{f.name} tool"
-        untrim = {"command": "surface.untrim",
-                  "params": {"face": face, "outer": True, "body_name": name, "name": f"{f.name} (tool)"}}
-        ok, res, _err = self.sc.probe([untrim, {"command": "model.edges", "params": {"body": name}},
-                                       {"command": "inspect.measure", "params": {"bodies": list(bodies)}}])
-        if not ok:
-            return None
-        edges = res[1]["edges"] if isinstance(res[1], dict) else res[1][0]["edges"]
-        boxes = [b["bbox"] for b in res[2].get("bodies", [])]
-        if not edges or not boxes:
-            return None
-        lo = [min(b["min"][i] for b in boxes) for i in range(3)]
-        hi = [max(b["max"][i] for b in boxes) for i in range(3)]
-        reach = clean(length(sub(hi, lo)) + 1, 3)
-        out = [step(untrim["command"], untrim["params"]),
-               step("surface.extend", {"body": name, "edges": [e["mid"] for e in edges], "distance": reach,
-                                       "mode": "natural", "name": f"{f.name} (extended)"})]
-        for s in steps:
-            out.append(step(s["command"], dict(s["params"], tool={"body": name, "point": face["point"]},
-                                               tool_sheet="body")))
-        out.append(step("solid.remove", {"bodies": [name], "name": f"{f.name} (tool removed)"}))
-        return out
+        variants = []
+        for outer, modes in ((False, ("natural", "tangent")), (True, ("natural",))):
+            untrim = {"command": "surface.untrim",
+                      "params": {"face": face, "outer": outer, "body_name": name, "name": f"{f.name} (tool)"}}
+            ok, res, _err = self.sc.probe([untrim, {"command": "model.edges", "params": {"body": name}},
+                                           {"command": "inspect.measure", "params": {"bodies": list(bodies)}}])
+            if not ok:
+                continue
+            edges = res[1]["edges"] if isinstance(res[1], dict) else res[1][0]["edges"]
+            boxes = [b["bbox"] for b in res[2].get("bodies", [])]
+            if not edges or not boxes:
+                continue
+            lo = [min(b["min"][i] for b in boxes) for i in range(3)]
+            hi = [max(b["max"][i] for b in boxes) for i in range(3)]
+            reach = clean(length(sub(hi, lo)) + 1, 3)
+            for mode in modes:
+                out = [step(untrim["command"], untrim["params"]),
+                       step("surface.extend", {"body": name, "edges": [e["mid"] for e in edges],
+                                               "distance": reach, "mode": mode, "name": f"{f.name} (extended)"})]
+                for s in steps:
+                    out.append(step(s["command"], dict(s["params"], tool={"body": name, "point": face["point"]},
+                                                       tool_sheet="body")))
+                out.append(step("solid.remove", {"bodies": [name], "name": f"{f.name} (tool removed)"}))
+                variants.append(out)
+        return variants
 
     # .. construction geometry
     def datum_geometry(self, f):
@@ -2125,9 +2239,13 @@ class Converter:
                     faces.append(mm(topo.face_point(node)))
                     body = body or self.body[pid]
         pl = self.plane_spec(tv_name(p[1]), t) if len(p) > 1 else None
+        if faces and pl is None and len(p) > 1:
+            if self.replace_by_split(f, body, tv_name(p[1]), t):
+                return
         if not faces or pl is None:
             self.note(f, "failed", "its faces could not be found" if not faces else
-                      "its target is not a plane (only planar targets are converted)")
+                      "its target is not a plane, and cutting the body with it did not give "
+                      "Shapr3D's result")
             return
         params = {"faces": faces, "body": body, "name": f.name}
         if isinstance(pl[0], dict) and "face" in pl[0]:
@@ -2135,6 +2253,56 @@ class Converter:
         else:
             params["target"] = pl[0]
         self.try_variants(f, [[step("solid.replace_face", params)]])
+
+    def replace_by_split(self, f, body, target, t):
+        """Face Replacement onto a curved face, where it trims the body: split the body with the
+        target face's surface, extended as a sheet, and keep the piece that matches Shapr3D's
+        result. A replacement that grows the body is not made this way."""
+        want = None
+        for c in f.calls:
+            for pid, _b, after, *_ in c.entries:
+                if after is not None and self.body.get(pid) == body:
+                    want = self.parts[pid].at(after).body_bbox()
+        tool = None
+        for pid, _k, node, topo in self.R.entities(target, t, ("face",)):
+            if pid in self.body and topo.face_point(node) is not None:
+                tool = {"body": self.body[pid], "point": mm(topo.face_point(node))}
+                break
+        if want is None or tool is None or body is None:
+            return False
+        want = [mm(want[0], 3), mm(want[1], 3)]
+        ok, res, _err = self.sc.probe([step("inspect.measure", {})])
+        if not ok:
+            return False
+        before = {b["name"] for b in res[-1].get("bodies", [])}
+        split = [step("solid.split_body", {"body": body, "name": f.name})]
+        best = None
+        for steps in self.sheet_split(f, tool, [body], split):
+            ok, res, _err = self.sc.probe([{"command": x["command"], "params": x["params"]}
+                                           for x in steps + self.measure_step()])
+            if not ok:
+                continue
+            pieces = [b for b in res[-1].get("bodies", []) if b["name"] == body or b["name"] not in before]
+            for b in pieces:
+                got = [b["bbox"]["min"], b["bbox"]["max"]]
+                err = max(abs(want[i][k] - got[i][k]) for i in range(2) for k in range(3))
+                if best is None or err < best[0]:
+                    best = (err, steps, b["name"], [x["name"] for x in pieces if x is not b])
+        if best is None or best[0] > 1.0:
+            return False
+        _err, steps, keep, waste = best
+        steps = list(steps)
+        if waste:
+            steps.append(step("solid.remove", {"bodies": waste, "name": f"{f.name} (trimmed)"}))
+        if keep != body:
+            steps.append(step("body.rename", {"body": keep, "name": body}))
+        res = self.commit(f, steps + self.measure_step())
+        if res is None:
+            return True
+        self.note(f, "note", "made by cutting the body with the target face: SolidCraft's Replace "
+                             "Face takes only planar targets")
+        self.check(f, res[-1])
+        return True
 
     def measure_step(self):
         return [step("inspect.measure", {})]
@@ -2158,6 +2326,11 @@ class Converter:
             return measured
         sc = {b["name"]: b for b in measured.get("bodies", [])}
         new = [pid for pid in self.new_pids(f) if self.body.get(pid) in sc and pid not in self.carried]
+        if f.op == "Split":  # the body that was cut is one of the pieces, and may be either
+            before = set(self.R.live_partitions(f.t0))
+            new = [e[0] for c in f.calls for e in c.entries if e[0] in before and e[2] is not None
+                   and self.body.get(e[0]) in sc][:1] + new
+            new = list(dict.fromkeys(new))
         names = [self.body[pid] for pid in new]
         if len(new) < 2:
             return measured

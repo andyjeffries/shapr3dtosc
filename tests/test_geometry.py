@@ -95,3 +95,20 @@ class Surfaces(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FitSplineAsBspline(unittest.TestCase):
+    def test_uses_the_stored_bspline_and_gives_its_ends_the_fit_point_ids(self):
+        from shapr3dtosc.convert import fit_spline_as_bspline
+        d = {"type": 4, "degree": 3, "periodic": False, "knots": [0.0, 0.5, 1.0], "multiplicities": [4, 1, 4],
+             "interpolatingPoints": [{"id": 7, "x": 0.0, "y": 0.0}, {"id": 8, "x": 1.0, "y": 1.0},
+                                     {"id": 9, "x": 2.0, "y": 0.0}],
+             "controlPointPositions": [{"x": 0.0, "y": 0.0}, {"x": 0.5, "y": 1.2}, {"x": 1.0, "y": 1.3},
+                                       {"x": 1.5, "y": 1.2}, {"x": 2.0, "y": 0.0}]}
+        out = fit_spline_as_bspline(d)
+        self.assertEqual(out["type"], 3)
+        self.assertEqual(len(out["controlPoints"]), 5)
+        self.assertEqual((out["controlPoints"][0]["id"], out["controlPoints"][-1]["id"]), (7, 9))
+        self.assertNotIn("id", out["controlPoints"][1])
+        self.assertEqual(out["multiplicities"], [4, 1, 4])
+        self.assertNotIn("id", d["controlPointPositions"][0])    # the input is left alone
