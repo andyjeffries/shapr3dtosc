@@ -14,6 +14,11 @@ from .core import *  # noqa: F401,F403
 LIBRARY_COLOURS = {132: "#CEB48A", 48: "#553D2F"}
 
 
+def benign_drop(err):
+    """A dropped step that loses nothing: an edge SolidCraft had already projected into the sketch."""
+    return "already projected into this sketch" in (err or "")
+
+
 def body_props(ws, feats, calls, resolver):
     """Partition -> {name, colour} from Metadata, following §13.2."""
     names = resolver.names
@@ -319,7 +324,8 @@ class Converter:
     def commit(self, f, steps, what=None):
         ok, res, err, dropped = self.sc.commit(steps)
         for s, e in dropped:
-            self.note(f, "dropped", f"{s.get('note') or s['command']}: {e}")
+            if not benign_drop(e):
+                self.note(f, "dropped", f"{s.get('note') or s['command']}: {e}")
         if not ok:
             self.note(f, "failed", (err or {}).get("error", "?"))
             return None
@@ -1252,7 +1258,8 @@ class Converter:
             if steps is not None:
                 ok, res, err, dropped = self.sc.commit(steps + self.measure_step())
         for s, e in dropped:
-            self.note(f, "dropped", f"{s.get('note') or s['command']}: {e}")
+            if not benign_drop(e):
+                self.note(f, "dropped", f"{s.get('note') or s['command']}: {e}")
         if not ok:
             self.note(f, "failed", (err or {}).get("error", "?"))
             return
@@ -1299,14 +1306,19 @@ class Converter:
         lo, hi = 1 - self.BLEND_SHRINK, 1.0
         if not works(lo):
             # SolidCraft may say how large it can make it: closer to Shapr3D's than no blend
-            m = re.search(r"builds at a radius of ([0-9.]+) mm", str((err or {}).get("error", "")))
+            msg = str((err or {}).get("error", ""))
+            m = re.search(r"builds at a radius of ([0-9.]+) mm", msg)
             want = rest[0]["params"].get(key) if rest else None
-            if not (m and want):
+            if m and want:
+                k = float(m.group(1)) * 0.999 / want
+                if not (0.5 <= k < lo and works(k)):
+                    return None
+                lo = hi = k
+            elif "the blend failed" in msg and works(0.5):
+                # the kernel gave up with no size to offer: search down to half of Shapr3D's
+                lo, hi = 0.5, lo
+            else:
                 return None
-            k = float(m.group(1)) * 0.999 / want
-            if not (0.5 <= k < lo and works(k)):
-                return None
-            lo = hi = k
         for _ in range(6 if hi > lo else 0):
             mid = (lo + hi) / 2
             lo, hi = (mid, hi) if works(mid) else (lo, mid)
@@ -1563,8 +1575,9 @@ class Converter:
         t = max((self.R.call_index.get(id(c), f.t0) for c in f.calls), default=f.t0) + 1
         return set(self.R.live_partitions(t))
 
-    def axis_spec(self, n, t):
-        """A Shapr3D axis reference -> (SolidCraft axis, origin mm, unit direction)."""
+    def axis_spec(self, n, t, sketch_line=False):
+        """A Shapr3D axis reference -> (SolidCraft axis, origin mm, unit direction). With
+        sketch_line, a sketch line is named as itself (as solid.revolve takes it)."""
         b, ty, j = self.base_name(n)
         if ty == 16 and j.get("kind") in (0, 1, 2):
             d = [(1, 0, 0), (0, 1, 0), (0, 0, 1)][j["kind"]]
@@ -1575,7 +1588,12 @@ class Converter:
             if d and d.get("type") == 0:
                 a = self.s2w(sk, d["start"]["x"], d["start"]["y"])
                 e = self.s2w(sk, d["end"]["x"], d["end"]["y"])
-                o, u = mm(a), unit(sub(e, a))
+                o, u = mm(a, 9), unit(sub(e, a))
+                ref = sk.get("curve_ref", {}).get(j["curveID"])
+                if sketch_line and isinstance(ref, str) and ref not in ("x", "y") and sk.get("done"):
+                    # the line itself: exactly on the profile's own edge, where a rounded origin
+                    # can sit just off it and a full turn fails
+                    return {"sketch": sk["sc_name"], "curve": ref}, tuple(o), u
                 return {"origin": o, "dir": [clean(x, 12) for x in u]}, tuple(o), u
             return None
         for pid, kind, node, topo in self.R.entities(n, t, ("edge", "face")):
@@ -1588,13 +1606,13 @@ class Converter:
                     return {"edge": mm(topo.edge_point(node))}, tuple(mm(c["pvec"])), u
                 if c.name in ("CIRCLE", "ELLIPSE"):
                     u = unit(c["normal"])
-                    o = mm(c["centre"])
+                    o = mm(c["centre"], 9)
                     return {"origin": o, "dir": [clean(x, 12) for x in u]}, tuple(o), u
             else:
                 srf = topo.surface(node)
                 if srf is not None and srf.name in ("CYLINDER", "CONE"):
                     u = unit(srf["axis"])
-                    o = mm(srf["pvec"])
+                    o = mm(srf["pvec"], 9)
                     return {"origin": o, "dir": [clean(x, 12) for x in u]}, tuple(o), u
                 if srf is not None and srf.name == "PLANE":
                     u = unit(srf["normal"])
@@ -1678,6 +1696,9 @@ class Converter:
             for steps in variants:
                 ok, res, _err = self.sc.probe([{"command": x["command"], "params": x["params"]}
                                                 for x in steps + self.measure_step()])
+                if os.environ.get("SHAPR3DTOSC_DEBUG"):
+                    print(f"  {f.name} variant {json.dumps([x['params'] for x in steps])[:300]}: "
+                          f"{'ok' if ok else (_err or {}).get('error', '')[:200]}", file=sys.stderr)
                 if ok and not self.problems(f, res[-1], []):
                     first_ok = steps
                     break
@@ -1708,23 +1729,25 @@ class Converter:
         p = f.params
         t = f.t0
         angle = math.degrees(abs(tv_qty(p[2]))) if len(p) > 2 else 360.0
-        ax = self.axis_spec(tv_name(p[1]), t)
+        ax = self.axis_spec(tv_name(p[1]), t, sketch_line=True)
         if ax is None:
             self.note(f, "failed", "its axis could not be found")
             return
         spec, o, u = ax
-        axes = [spec]
-        if angle < 360 - 1e-9:
-            axes.append({"origin": list(o), "dir": [clean(-x, 12) for x in u]})
         mode = tv_int(p[4]) if len(p) > 4 else 0
         common = {"name": f.name}
         common.update(self.operation_params(f, mode, tv_names(p[5]) if len(p) > 5 else [], self.new_pids(f)))
         if angle < 360 - 1e-9:
             common["angle"] = clean(angle, 9)
+        # SolidCraft turns the way the sketch's normal sweeps whichever way the axis points;
+        # the other way round is the turn on the second side alone
+        turns = [{}]
+        if angle < 360 - 1e-9:
+            turns.append({"angle": 0, "angle2": common["angle"]})
         variants = []
         for prof in self.profile_variants(tv_names(p[0]), t):
-            for a in axes:
-                variants.append([step("solid.revolve", dict(common, axis=a, **prof))])
+            for tr in turns:
+                variants.append([step("solid.revolve", dict(common, axis=spec, **tr, **prof))])
         if not variants:
             self.note(f, "failed", "its profiles could not be found")
             return
@@ -1992,7 +2015,37 @@ class Converter:
         variants = [steps]
         if "sketch" in tool:
             variants.append([step(x["command"], dict(x["params"], extend=False)) for x in steps])
+        if "tool" in tool:
+            alt = self.sheet_split(f, tool["tool"], bodies, steps)
+            if alt:
+                variants.append(alt)
         self.try_variants(f, variants)
+
+    def sheet_split(self, f, face, bodies, steps):
+        """The split steps cutting with a copy of the tool face, extended across the bodies as a
+        sheet. SolidCraft's own extension of a free-form face can stop short of the body."""
+        name = f"{f.name} tool"
+        untrim = {"command": "surface.untrim",
+                  "params": {"face": face, "outer": True, "body_name": name, "name": f"{f.name} (tool)"}}
+        ok, res, _err = self.sc.probe([untrim, {"command": "model.edges", "params": {"body": name}},
+                                       {"command": "inspect.measure", "params": {"bodies": list(bodies)}}])
+        if not ok:
+            return None
+        edges = res[1]["edges"] if isinstance(res[1], dict) else res[1][0]["edges"]
+        boxes = [b["bbox"] for b in res[2].get("bodies", [])]
+        if not edges or not boxes:
+            return None
+        lo = [min(b["min"][i] for b in boxes) for i in range(3)]
+        hi = [max(b["max"][i] for b in boxes) for i in range(3)]
+        reach = clean(length(sub(hi, lo)) + 1, 3)
+        out = [step(untrim["command"], untrim["params"]),
+               step("surface.extend", {"body": name, "edges": [e["mid"] for e in edges], "distance": reach,
+                                       "mode": "natural", "name": f"{f.name} (extended)"})]
+        for s in steps:
+            out.append(step(s["command"], dict(s["params"], tool={"body": name, "point": face["point"]},
+                                               tool_sheet="body")))
+        out.append(step("solid.remove", {"bodies": [name], "name": f"{f.name} (tool removed)"}))
+        return out
 
     # .. construction geometry
     def datum_geometry(self, f):

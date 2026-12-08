@@ -46,7 +46,7 @@ Environment variables, for debugging:
 |---|---|
 | `SHAPR3DTOSC_STEP_TIMEOUT` | Seconds one SolidCraft step may take before it counts as failed (default 180). |
 | `SHAPR3DTOSC_STOP_AFTER` | A feature name: stop converting after it. |
-| `SHAPR3DTOSC_DEBUG` | Set to `1` to log how bodies are resolved, how sketch regions are matched to SolidCraft profiles and which extrude variants were tried. |
+| `SHAPR3DTOSC_DEBUG` | Set to `1` to log how bodies are resolved, how sketch regions are matched to SolidCraft profiles and which variants of each feature were tried, with SolidCraft's answer to each. |
 
 Tests: `python3 -m unittest discover tests`.
 
