@@ -1494,18 +1494,30 @@ class Converter:
         by_body = collections.OrderedDict()
         for pid, _k, node, topo in faces:
             by_body.setdefault(pid, []).append(mm(topo.face_point(node)))
-        steps = []
-        for pid, picks in by_body.items():
-            params = {"faces": picks, "distance": clean(total * M2MM), "name": f.name}
-            if pid in self.body:
-                params["body"] = self.body[pid]
-            steps.append(step("solid.offset_face", params))
-        ok, res, err, _dropped = self.sc.commit(steps + self.measure_step())
+
+        def offsets(by_body):
+            steps = []
+            for pid, picks in by_body.items():
+                params = {"faces": picks, "distance": clean(total * M2MM), "name": f.name}
+                if pid in self.body:
+                    params["body"] = self.body[pid]
+                steps.append(step("solid.offset_face", params))
+            return steps
+        ok, res, err, _dropped = self.sc.commit(offsets(by_body) + self.measure_step())
+        if not ok:  # a pick near an edge can land on the face across it
+            matched = self.rematched(None, faces)
+            if matched and matched != by_body:
+                by_body = matched
+                ok, res, err, _dropped = self.sc.commit(offsets(by_body) + self.measure_step())
         if ok:
             self.check(f, res[-1])
             return
         # SolidCraft's offset keeps the topology; moving a face onto another (a floor pushed
         # through to the underside) needs the same change made as a face extrusion instead.
+        # Only flat faces extrude: a curved face's pick that extrudes has hit a neighbour.
+        if any(getattr(topo.surface(node), "name", None) != "PLANE" for _p, _k, node, topo in faces):
+            self.note(f, "failed", err.get("error", "?"))
+            return
         steps = []
         for pid, picks in by_body.items():
             for pick in picks:
@@ -1575,7 +1587,7 @@ class Converter:
                 if kind == "body" and self.body[pid] not in bodies:
                     bodies.append(self.body[pid])
                 elif kind == "face":
-                    faces.append((self.body[pid], mm(topo.face_point(node))))
+                    faces.append((pid, kind, node, topo))
         if not bodies and faces:
             return self.move_faces(f, faces, m)
         if not bodies and self.move_datums(f, body_names, m):
@@ -1624,7 +1636,7 @@ class Converter:
         return True
 
     def move_faces(self, f, faces, m):
-        """Move (and turn) faces of a body by the recorded rigid transform."""
+        """Move (and turn) faces (pid, kind, node, topology) by the recorded rigid transform."""
         R = [[m[c * 4 + r] for c in range(3)] for r in range(3)]
         tr = [m[12] * M2MM, m[13] * M2MM, m[14] * M2MM]
         tr_ = R[0][0] + R[1][1] + R[2][2]
@@ -1637,10 +1649,21 @@ class Converter:
                 ax = max(cols, key=length)
             params.update(axis=[clean(x, 12) for x in unit(ax)], angle=clean(math.degrees(ang), 9),
                           origin=[0, 0, 0])
-        steps = [step("solid.transform_face", dict(params, face=q, body=b,
-                                                   name=f.name if i == 0 else f"{f.name} ({i + 1})"))
-                 for i, (b, q) in enumerate(faces)]
-        self.try_variants(f, [steps])
+
+        def moves(by_pid):
+            picks = [(self.body[pid], q) for pid, qs in by_pid.items() for q in qs]
+            return [step("solid.transform_face", dict(params, face=q, body=b,
+                                                      name=f.name if i == 0 else f"{f.name} ({i + 1})"))
+                    for i, (b, q) in enumerate(picks)]
+        by_pid = collections.OrderedDict()
+        for pid, _k, node, topo in faces:
+            by_pid.setdefault(pid, []).append(mm(topo.face_point(node)))
+        variants = [moves(by_pid)]
+        ok, _r, err = self.sc.probe([{"command": x["command"], "params": x["params"]} for x in variants[0]])
+        matched = None if ok else self.rematched(err, faces)
+        if matched:
+            variants.append(moves(matched))
+        self.try_variants(f, variants)
 
     def op_Transform(self, f):
         # newer files put the bodies in the second slot and leave the first empty
@@ -2045,26 +2068,78 @@ class Converter:
                               [step("solid.pattern.rectangular", alt)]])
 
     # .. shell, split
+    SC_SURFACE = {"PLANE": "plane", "CYLINDER": "cylinder", "CONE": "cone", "SPHERE": "sphere", "TORUS": "torus"}
+
+    def matched_face_points(self, body, shapr_faces):
+        """Points on the SolidCraft faces of `body` that stand for Shapr3D's faces (node, topology)
+        whose own points miss, as a face a step off an edge does when SolidCraft's surfaces lie a
+        little apart: the face of the same kind of surface, the nearest to its centre where there
+        are several. None when one can't be told."""
+        ok, res, _err = self.sc.probe([{"command": "model.faces", "params": {"body": body}}])
+        if not ok:
+            return None
+        scf = res[0].get("faces", []) if isinstance(res[0], dict) else res[0]
+        out = []
+        for node, topo in shapr_faces:
+            s = topo.surface(node)
+            kind = self.SC_SURFACE.get(s.name if s is not None else None)
+            cands = [g for g in scf if (g.get("surface_type") == kind if kind
+                                        else g.get("surface_type") in ("spline", "other"))]
+            ring = [q for lp in topo.loops(node) for q in topo.loop_polyline(lp)]
+            if not cands or not ring:
+                return None
+            c = mm(tuple(sum(q[i] for q in ring) / len(ring) for i in range(3)))
+            cands.sort(key=lambda g: length(sub(g["centroid"], c)))
+            if len(cands) > 1 and length(sub(cands[1]["centroid"], c)) < 2 * length(sub(cands[0]["centroid"], c)):
+                return None
+            out.append(cands[0]["point"])
+        return out
+
+    def rematched(self, err, entities):
+        """After a pick missed (`err`; None: whatever the error), picks for the same faces (pid, kind, node, topology) on
+        the SolidCraft faces that stand for them, by partition, from matched_face_points; None
+        when the error was not a miss or a face can't be told."""
+        if err is not None and not re.search(r"no face at|not on a face|no face of", str(err.get("error"))):
+            return None
+        groups = collections.OrderedDict()
+        for pid, _k, node, topo in entities:
+            if pid not in self.body:
+                return None
+            groups.setdefault(pid, []).append((node, topo))
+        out = collections.OrderedDict()
+        for pid, nodes in groups.items():
+            pts = self.matched_face_points(self.body[pid], nodes)
+            if not pts:
+                return None
+            out[pid] = [list(q) for q in dict.fromkeys(map(tuple, pts))]
+        return out
+
     def op_Shell(self, f):
         p = f.params
         t = f.t0
-        faces = collections.OrderedDict()   # body -> open faces (one Shell can hollow several)
-        for n in tv_names(p[0]):
-            for pid, _k, node, topo in self.R.entities(n, t, ("face",)):
-                if pid in self.body:
-                    q = mm(topo.face_point(node))
-                    if q not in faces.setdefault(self.body[pid], []):
-                        faces[self.body[pid]].append(q)
-        if not faces:
+        ents = [e for n in tv_names(p[0]) for e in self.R.entities(n, t, ("face",)) if e[0] in self.body]
+        if not ents:
             self.note(f, "failed", "none of its faces could be found")
             return
         th = tv_qty(p[1]) * M2MM
-        variants = []
-        for d in (("inside", "outside") if th >= 0 else ("outside", "inside")):
-            variants.append([step("solid.shell", {"body": b, "faces": fs, "thickness": clean(abs(th), 9),
-                                                  "direction": d,
-                                                  "name": f.name if i == 0 else f"{f.name} ({i + 1})"})
-                             for i, (b, fs) in enumerate(faces.items())])
+
+        def shells(by_pid):
+            faces = collections.OrderedDict()   # body -> open faces (one Shell can hollow several)
+            for pid, qs in by_pid.items():
+                fs = faces.setdefault(self.body[pid], [])
+                fs += [q for q in qs if q not in fs]
+            return [[step("solid.shell", {"body": b, "faces": fs, "thickness": clean(abs(th), 9),
+                                          "direction": d, "name": f.name if i == 0 else f"{f.name} ({i + 1})"})
+                     for i, (b, fs) in enumerate(faces.items())]
+                    for d in (("inside", "outside") if th >= 0 else ("outside", "inside"))]
+        by_pid = collections.OrderedDict()
+        for pid, _k, node, topo in ents:
+            by_pid.setdefault(pid, []).append(mm(topo.face_point(node)))
+        variants = shells(by_pid)
+        ok, _r, err = self.sc.probe([{"command": x["command"], "params": x["params"]} for x in variants[0]])
+        matched = None if ok else self.rematched(err, ents)
+        if matched:
+            variants += shells(matched)
         self.try_variants(f, variants)
 
     def sketch_feature_id(self, sk):
@@ -2240,7 +2315,7 @@ class Converter:
                     body = body or self.body[pid]
         pl = self.plane_spec(tv_name(p[1]), t) if len(p) > 1 else None
         if faces and pl is None and len(p) > 1:
-            if self.replace_by_split(f, body, tv_name(p[1]), t):
+            if self.replace_by_split(f, body, tv_name(p[1]), t, faces):
                 return
         if not faces or pl is None:
             self.note(f, "failed", "its faces could not be found" if not faces else
@@ -2254,30 +2329,51 @@ class Converter:
             params["target"] = pl[0]
         self.try_variants(f, [[step("solid.replace_face", params)]])
 
-    def replace_by_split(self, f, body, target, t):
+    def replace_by_split(self, f, body, target, t, near=()):
         """Face Replacement onto a curved face, where it trims the body: split the body with the
         target face's surface, extended as a sheet, and keep the piece that matches Shapr3D's
-        result. A replacement that grows the body is not made this way."""
+        result. A replacement that grows the body is not made this way. Where SolidCraft has
+        the target as several faces, those of its kind nearest the replaced faces (`near`) are
+        tried too; a piece off by more than 1 mm is kept only when it is closer to Shapr3D's
+        result than the uncut body, and reported."""
         want = None
         for c in f.calls:
             for pid, _b, after, *_ in c.entries:
                 if after is not None and self.body.get(pid) == body:
                     want = self.parts[pid].at(after).body_bbox()
-        tool = None
+        tools = []
         for pid, _k, node, topo in self.R.entities(target, t, ("face",)):
             if pid in self.body and topo.face_point(node) is not None:
-                tool = {"body": self.body[pid], "point": mm(topo.face_point(node))}
+                tools.append({"body": self.body[pid], "point": mm(topo.face_point(node))})
+                if near:
+                    s = topo.surface(node)
+                    kind = self.SC_SURFACE.get(s.name if s is not None else None)
+                    ok, res, _err = self.sc.probe([{"command": "model.faces", "params": {"body": self.body[pid]}}])
+                    scf = (res[0].get("faces", []) if isinstance(res[0], dict) else res[0]) if ok else []
+                    c = tuple(sum(q[i] for q in near) / len(near) for i in range(3))
+                    cands = [g for g in scf if (g.get("surface_type") == kind if kind
+                                                else g.get("surface_type") in ("spline", "other"))]
+                    cands.sort(key=lambda g: length(sub(g["centroid"], c)))
+                    tools += [{"body": self.body[pid], "point": g["point"]} for g in cands[:2]]
                 break
-        if want is None or tool is None or body is None:
+        if want is None or not tools or body is None:
             return False
         want = [mm(want[0], 3), mm(want[1], 3)]
         ok, res, _err = self.sc.probe([step("inspect.measure", {})])
         if not ok:
             return False
         before = {b["name"] for b in res[-1].get("bodies", [])}
+        uncut = [[b["bbox"]["min"], b["bbox"]["max"]] for b in res[-1].get("bodies", []) if b["name"] == body]
+        limit = 1.0
+        if uncut:
+            limit = max(limit, min(max(abs(want[i][k] - uncut[0][i][k]) for i in range(2) for k in range(3)) - 0.5, 5.0))
         split = [step("solid.split_body", {"body": body, "name": f.name})]
         best = None
-        for steps in self.sheet_split(f, tool, [body], split):
+        variants = []
+        for tool in tools:  # SolidCraft's own extension of the face last
+            variants += self.sheet_split(f, tool, [body], split)
+            variants.append([step("solid.split_body", {"body": body, "name": f.name, "tool": tool})])
+        for steps in variants:
             ok, res, _err = self.sc.probe([{"command": x["command"], "params": x["params"]}
                                            for x in steps + self.measure_step()])
             if not ok:
@@ -2288,7 +2384,7 @@ class Converter:
                 err = max(abs(want[i][k] - got[i][k]) for i in range(2) for k in range(3))
                 if best is None or err < best[0]:
                     best = (err, steps, b["name"], [x["name"] for x in pieces if x is not b])
-        if best is None or best[0] > 1.0:
+        if best is None or best[0] > limit:
             return False
         _err, steps, keep, waste = best
         steps = list(steps)
