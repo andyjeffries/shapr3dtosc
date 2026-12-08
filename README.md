@@ -40,6 +40,16 @@ bin/shapr3dtosc INPUT.shapr [-o OUTPUT.sc] [-f] [--script FILE] [--keep-temp] [-
 | `--cli PATH` | The `solidcraft-cli` to use. |
 | `-v`, `--verbose` | Show every step, and the traceback when a feature fails to convert. |
 
+Environment variables, for debugging:
+
+| Variable | Meaning |
+|---|---|
+| `SHAPR3DTOSC_STEP_TIMEOUT` | Seconds one SolidCraft step may take before it counts as failed (default 180). |
+| `SHAPR3DTOSC_STOP_AFTER` | A feature name: stop converting after it. |
+| `SHAPR3DTOSC_DEBUG` | Set to `1` to log how bodies are resolved, how sketch regions are matched to SolidCraft profiles and which extrude variants were tried. |
+
+Tests: `python3 -m unittest discover tests`.
+
 It can also be run as a module: `python3 -m shapr3dtosc INPUT.shapr`. To put it on your
 `PATH`, link the launcher: `ln -s "$PWD/bin/shapr3dtosc" ~/.local/bin/`.
 

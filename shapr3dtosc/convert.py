@@ -109,7 +109,11 @@ class SolidCraft:
             argv += ["--in", self.ck]
         if save:
             argv += ["--save", save]
-        p = subprocess.run(argv, capture_output=True, text=True)
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=STEP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # SolidCraft can spin on one kernel operation; the step fails rather than the run
+            return False, None, {"error": f"SolidCraft did not finish in {STEP_TIMEOUT:g} s"}
         res = None
         try:
             with open(out) as f:
@@ -156,6 +160,9 @@ class SolidCraft:
             return False, res, err, dropped
 
 
+STEP_TIMEOUT = float(os.environ.get("SHAPR3DTOSC_STEP_TIMEOUT", "180"))
+
+
 def step(command, params, optional=False, note=None):
     return {"command": command, "params": params, "optional": optional, "note": note}
 
@@ -183,6 +190,8 @@ class Converter:
         self.sc = SolidCraft(workdir, cli, verbose)
         self.body = {}          # partition -> SolidCraft body name
         self.datum = {}         # construction plane/axis partition -> SolidCraft name
+        self.datum_pos = {}     # moved construction plane partition -> (origin m, unit normal)
+        self.carried = set()    # new partitions that carry on an input body (and keep its name)
         self.used_names = set()
         self.sketches = {}      # Shapr SketchID -> info dict
         self.report = []        # (feature, status, detail)
@@ -211,10 +220,16 @@ class Converter:
         self.body[pid] = name
         return name
 
-    def bodies_of(self, names, t):
+    def bodies_of(self, names, t, f=None):
+        """SolidCraft bodies for Shapr3D names. Given the feature, a name that leads to several
+        bodies keeps those the feature changed, when it changed any."""
         out = []
+        written = {e[0] for c in f.calls for e in c.entries} if f is not None else set()
         for n in names:
-            for pid, kind, _node, _topo in self.R.entities(n, t, ("body", "face", "edge")):
+            ents = self.R.entities(n, t, ("body", "face", "edge"))
+            if len({e[0] for e in ents}) > 1 and {e[0] for e in ents} & written:
+                ents = [e for e in ents if e[0] in written]
+            for pid, kind, _node, _topo in ents:
                 if os.environ.get("SHAPR3DTOSC_DEBUG"):
                     warn(f"bodies_of {n} @{t}: {pid} {kind} -> {self.body.get(pid)}")
                 if pid in self.body and self.body[pid] not in out:
@@ -406,6 +421,7 @@ class Converter:
                 pos[pid] = (d.get("x", 0.0), d.get("y", 0.0))
 
         # projected (managed) curves: model edges linked into the sketch, or datum axes
+        projected = set()
         for cid, (d, managed) in sorted(sk["curves"].items()):
             if managed is None:
                 continue
@@ -423,8 +439,12 @@ class Converter:
                     ref = {"edge": pick}
                     if pid in self.body:
                         ref["body"] = self.body[pid]
-                    steps.append(step("sketch.project", {"refs": [ref]}, optional=True,
-                                      note=f"projected edge (curve {cid})"))
+                    key = (ref.get("body"), tuple(pick))
+                    if key not in projected:
+                        # two of Shapr3D's curves can stand for one edge: SolidCraft projects it once
+                        projected.add(key)
+                        steps.append(step("sketch.project", {"refs": [ref]}, optional=True,
+                                          note=f"projected edge (curve {cid})"))
             if ref is None and d.get("type") == 0:
                 # a datum axis: SolidCraft's own sketch axis when it lies on one
                 a = sc_pt(d["start"]["x"], d["start"]["y"])
@@ -685,6 +705,7 @@ class Converter:
         for fins in loops:
             segs, free, missing = [], {}, 0
             for fin in fins:
+                first = len(segs)
                 for oe in fin.get("originalEdgesWithSense", []):
                     n = oe.get("originalEdgeOrCurve")
                     t2, j2 = self.R.names.get(n, (None, {}))
@@ -712,6 +733,9 @@ class Converter:
                     if not pts:
                         return None
                     segs.append(pts if oe.get("sense", True) else pts[::-1])
+                if len(segs) - first > 1 and not any(first <= k for k in free):
+                    # a fin's pieces are not listed in the order they run in
+                    segs[first:] = chain_pieces(segs[first:])
             if missing and len(segs) < 2:
                 return None
             used = set()
@@ -729,14 +753,7 @@ class Converter:
                 used.add(id(pts))
                 segs[i] = pts[::-1] if gap(pts[-1], e) < gap(pts[0], e) else pts
             if len(segs) > 1:
-                cut = [list(sg) for sg in segs]
-                for i in range(len(segs)):
-                    a, b = cut[i], cut[(i + 1) % len(segs)]
-                    _dd, ia, ib = min((((x[0] - y[0]) ** 2 + (x[1] - y[1]) ** 2), ia, ib)
-                                      for ia, x in enumerate(a) for ib, y in enumerate(b))
-                    cut[i] = a[:ia + 1]
-                    cut[(i + 1) % len(segs)] = b[ib:]
-                segs = cut
+                segs = trim_loop(segs)
             poly = [q for sg in segs for q in sg]
             if len(poly) >= 3:
                 polys.append(poly)
@@ -886,6 +903,9 @@ class Converter:
         draft = tv_qty(p[2]) if len(p) > 2 else 0.0
         upto = tv_names(p[3]) if len(p) > 3 else []
         extent = tv_int(p[4]) if len(p) > 4 else 0
+        if upto and extent != 1:
+            # a face kept from when the extent was "up to"; the extent now says distance
+            upto = []
         mode = tv_int(p[5]) if len(p) > 5 else 0
         targets = tv_names(p[6]) if len(p) > 6 else []
         sym = tv_bool(p[7]) if len(p) > 7 else False
@@ -965,13 +985,30 @@ class Converter:
                 dist = max(ds) if abs(max(ds)) >= abs(min(ds)) else min(ds)
                 self.note(f, "note", f"no stored distance; used the {abs(dist) * M2MM:.3f} mm of Shapr3D's result")
         d = dist * sgn
-        if sym:
+        side2 = tv_int(p[9]) if len(p) > 9 else 0
+        dist2 = tv_qty(p[13]) if len(p) > 13 else 0.0
+        if side2 == 1 and not sym and not upto:
+            # Two sides: the second the same distance (Shapr3D stores none of its own) or its own
+            if abs(dist2) > 1e-12:
+                params["distance"] = clean(abs(d) * M2MM)
+                params["distance2"] = clean(abs(dist2) * M2MM)
+                if d < 0:
+                    params["direction"] = "negative"
+            else:
+                params["direction"] = "symmetric"
+                params["distance"] = clean(2 * abs(dist) * M2MM)
+        elif sym:
             params["direction"] = "symmetric"
             params["distance"] = clean(abs(dist) * M2MM)
         else:
             params["distance"] = clean(abs(d) * M2MM)
             if d < 0:
                 params["direction"] = "negative"
+        start_type = tv_int(p[10]) if len(p) > 10 else 0
+        start = tv_qty(p[11]) if len(p) > 11 else 0.0
+        if start_type == 1 and abs(start) > 1e-12:
+            # Start: Offset, from the sketch plane along its normal
+            params["start_offset"] = clean(start * sgn * M2MM)
         if upto:
             ents = self.R.entities(upto[0], t, ("face", "vertex"))
             if ents:
@@ -992,9 +1029,18 @@ class Converter:
             else:
                 params["body_name"] = self.sc_body_name(new[0])
         else:
-            tg = self.bodies_of(targets, t)
+            tg = self.bodies_of(targets, t, f)
+            if not tg and targets:
+                # the names no longer lead anywhere: the bodies Shapr3D's record says it changed
+                before = set(self.R.live_partitions(t))
+                tg = list(dict.fromkeys(self.body[e[0]] for c in f.calls for e in c.entries
+                                        if e[0] in before and e[0] in self.body and e[0] != tool_pid))
             if tg:
                 params["targets"] = tg
+            elif targets and mode == 3:
+                # without its targets the cut would go through every body in its way
+                self.note(f, "failed", "the bodies it cuts could not be found")
+                return
         # Select the regions by the curves around them, as Shapr3D names them: that keeps a region
         # whole when curves drawn later cross it. Points on the result's cap faces are the
         # fallback, for regions bounded by projected edges or datum axes.
@@ -1192,9 +1238,82 @@ class Converter:
         if not steps:
             self.note(f, "failed", "none of its edges could be found")
             return
-        res = self.commit(f, steps + self.measure_step())
-        if res is not None:
-            self.check(f, res[-1])
+        ok, res, err, dropped = self.sc.commit(steps + self.measure_step())
+        if not ok and "tangent_chain: false" in str((err or {}).get("error")):
+            # SolidCraft followed the edges' tangent chain further than Shapr3D did
+            alt = [dict(s, params=dict(s["params"], tangent_chain=False)) for s in steps]
+            ok2, res2, err2, dropped2 = self.sc.commit(alt + self.measure_step())
+            if ok2:
+                ok, res, err, dropped, steps = ok2, res2, err2, dropped2, alt
+            else:
+                steps = alt
+        if not ok and self.blend_refused(err):
+            steps = self.fitted_blend(f, steps, "radius", err)
+            if steps is not None:
+                ok, res, err, dropped = self.sc.commit(steps + self.measure_step())
+        for s, e in dropped:
+            self.note(f, "dropped", f"{s.get('note') or s['command']}: {e}")
+        if not ok:
+            self.note(f, "failed", (err or {}).get("error", "?"))
+            return
+        self.check(f, res[-1])
+
+    # A fillet SolidCraft can't fit at Shapr3D's size is made a little smaller rather than
+    # left out: a missing blend changes the body's faces, which every later pick relies on;
+    # a slightly smaller one keeps them. Only a small cut is taken: a bigger one moves the
+    # faces later features pick by their place in Shapr3D's model too far.
+    BLEND_SHRINK = 0.05
+
+    @staticmethod
+    def blend_refused(err):
+        e = str((err or {}).get("error", ""))
+        return "blend failed" in e or "larger than the faces" in e
+
+    def fitted_blend(self, f, steps, key, err):
+        """The steps with every blend made the largest size (within BLEND_SHRINK of Shapr3D's)
+        that SolidCraft builds; None when even the smallest allowed one fails."""
+        def run(st):
+            ok, _r, _e = self.sc.probe([{"command": x["command"], "params": x["params"]} for x in st])
+            return ok
+        # the edges that fit at full size stay at it; only the others are made smaller
+        full, rest = [], []
+        for s in steps:
+            edges = s["params"].get("edges") or []
+            good = []
+            for e in edges:
+                if len(edges) > 1 and run(full + [dict(s, params=dict(s["params"], edges=good + [e]))]):
+                    good.append(e)
+            if good:
+                full.append(dict(s, params=dict(s["params"], edges=good)))
+            bad = [e for e in edges if e not in good]
+            if bad:
+                rest.append(dict(s, params=dict(s["params"], edges=bad,
+                                                name=f"{s['params'].get('name', f.name)} (fitted)" if good else
+                                                s["params"].get("name", f.name))))
+
+        def scaled(k):
+            return full + [dict(s, params=dict(s["params"], **{key: clean(s["params"][key] * k, 6)})) for s in rest]
+
+        def works(k):
+            return run(scaled(k))
+        lo, hi = 1 - self.BLEND_SHRINK, 1.0
+        if not works(lo):
+            # SolidCraft may say how large it can make it: closer to Shapr3D's than no blend
+            m = re.search(r"builds at a radius of ([0-9.]+) mm", str((err or {}).get("error", "")))
+            want = rest[0]["params"].get(key) if rest else None
+            if not (m and want):
+                return None
+            k = float(m.group(1)) * 0.999 / want
+            if not (0.5 <= k < lo and works(k)):
+                return None
+            lo = hi = k
+        for _ in range(6 if hi > lo else 0):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if works(mid) else (lo, mid)
+        out = scaled(lo)
+        sizes = ", ".join(f"{x['params'][key]} mm" for x in out[len(full):])
+        self.note(f, "note", f"made at {sizes}, the largest SolidCraft fits: {(err or {}).get('error', '?')[:160]}")
+        return out
 
     def op_Chamfer(self, f):
         p = f.params
@@ -1288,9 +1407,13 @@ class Converter:
     def op_Delete(self, f):
         t = f.t0
         bodies, faces = [], collections.OrderedDict()
+        # only what Shapr3D's record says went: a name can fall back on a body the deletion
+        # never touched (the half of a split SolidCraft could not make, say)
+        removed = {e[0] for c in f.calls for e in c.entries if e[2] is None}
         for n in tv_names(f.params[0]):
             for pid, kind, node, topo in self.R.entities(n, t, ("body", "face")):
-                if kind == "body" and pid in self.body:
+                if kind == "body" and pid in self.body and (pid in removed or not removed) \
+                        and self.body[pid] not in bodies:
                     bodies.append(self.body[pid])
                 elif kind == "face":
                     faces.setdefault(pid, []).append(mm(topo.face_point(node)))
@@ -1334,6 +1457,8 @@ class Converter:
                     faces.append((self.body[pid], mm(topo.face_point(node))))
         if not bodies and faces:
             return self.move_faces(f, faces, m)
+        if not bodies and self.move_datums(f, body_names, m):
+            return
         if not bodies:
             self.note(f, "failed", "none of its bodies could be found")
             return
@@ -1346,6 +1471,36 @@ class Converter:
         res = self.commit(f, [step("solid.move", params)] + self.measure_step())
         if res is not None:
             self.check(f, res[-1])
+
+    def move_datums(self, f, names, m):
+        """Move construction planes: SolidCraft's can't be moved, so each becomes a fixed plane
+        where the move puts it, which later references then use."""
+        planes = []
+        for n in names:
+            for pid, *_ in self.R.entities(n, f.t0, ("body", "face", "edge")):
+                if pid in self.datum and pid not in [q[0] for q in planes]:
+                    spec = self.plane_spec(n, f.t0)
+                    if spec is not None:
+                        planes.append((pid, spec))
+        if not planes:
+            return False
+        R = [[m[c * 4 + r] for c in range(3)] for r in range(3)]
+        tr = (m[12], m[13], m[14])
+        steps, moved = [], []
+        for i, (pid, (_sc, p, nrm)) in enumerate(planes):
+            p2 = tuple(sum(R[r][c] * p[c] for c in range(3)) + tr[r] for r in range(3))
+            n2 = unit(tuple(sum(R[r][c] * nrm[c] for c in range(3)) for r in range(3)))
+            moved.append((p2, n2))
+            name = f.name if i == 0 else f"{f.name} ({i + 1})"
+            steps.append(step("construct.plane.offset", {"base": {"origin": mm(p2), "normal": [clean(x, 12) for x in n2]},
+                                                          "offset": 0, "name": name}))
+        res = self.commit(f, steps)
+        if res is not None:
+            for i, (pid, _spec) in enumerate(planes):
+                self.datum[pid] = f.name if i == 0 else f"{f.name} ({i + 1})"
+                self.datum_pos[pid] = moved[i]
+            self.note(f, "note", "a construction plane can't be moved in SolidCraft: a new one is placed where it went")
+        return True
 
     def move_faces(self, f, faces, m):
         """Move (and turn) faces of a body by the recorded rigid transform."""
@@ -1471,6 +1626,7 @@ class Converter:
             p = topo.face_point(node)
             nrm = topo.face_normal_at(node, p)
             if pid in self.datum:
+                p, nrm = self.datum_pos.get(pid, (p, nrm))
                 return self.datum[pid], p, nrm
             if pid in self.body:
                 return {"face": mm(p)}, p, nrm
@@ -1542,7 +1698,7 @@ class Converter:
         elif op == "new" and new_pids:
             out["body_name"] = self.sc_body_name(new_pids[0])
         elif op != "new":
-            tg = self.bodies_of(targets, f.t0)
+            tg = self.bodies_of(targets, f.t0, f)
             if tg:
                 out["targets"] = tg
         return out
@@ -1617,17 +1773,33 @@ class Converter:
     def boolean(self, f, operation):
         p = f.params
         t = f.t0
-        tools = self.bodies_of(tv_names(p[1]), t)
-        targets = [b for b in self.bodies_of(tv_names(p[0]), t) if b not in tools]
+        tools = self.bodies_of(tv_names(p[1]), t, f)
+        targets = [b for b in self.bodies_of(tv_names(p[0]), t, f) if b not in tools]
+        if not targets and not tools and len(p) > 6:
+            # newer files list every body in one slot: the target is the one the call keeps
+            kept = {e[0] for c in f.calls for e in c.entries if e[2] is not None}
+            for n in tv_names(p[6]):
+                for b in self.bodies_of([n], t, f):
+                    pids = {pid for pid, *_ in self.R.entities(n, t, ("body", "face", "edge"))}
+                    (targets if pids & kept and not targets else tools).append(b)
+            tools = [b for b in tools if b not in targets]
         if not targets and len(tools) > 1:
             targets, tools = tools[:1], tools[1:]
         if not targets or not tools:
             self.note(f, "failed", "its bodies could not be found")
             return
-        alive = {self.body.get(pid) for pid in self.live_after(f)}
-        # Shapr3D may write the result to a new partition and drop the target's; SolidCraft
-        # keeps the target's name, so the new partition takes it
+        # Shapr3D may write a result to a new partition and drop the input's; SolidCraft keeps
+        # the input's name, so the new partition takes it: the input's own name says which
         new = [pid for pid in self.new_pids(f) if pid not in self.body]
+        t1 = max((self.R.call_index.get(id(c), t) for c in f.calls), default=t) + 1
+        for n in tv_names(p[0]) + tv_names(p[1]) + (tv_names(p[6]) if len(p) > 6 else []):
+            olds = [pid for pid, *_ in self.R.entities(n, t, ("body",)) if pid in self.body]
+            news = [pid for pid, *_ in self.R.entities(n, t1, ("body",)) if pid in new]
+            if len(olds) == 1 and len(news) == 1:
+                self.body[news[0]] = self.body[olds[0]]
+                self.carried.add(news[0])
+                new.remove(news[0])
+        alive = {self.body.get(pid) for pid in self.live_after(f)}
         gone = [b for b in targets if b not in alive]
         if new and len(new) == len(gone):
             for pid, b in zip(new, gone):
@@ -1653,7 +1825,7 @@ class Converter:
     def op_Mirror(self, f):
         p = f.params
         t = f.t0
-        bodies = self.bodies_of(tv_names(p[0]), t)
+        bodies = self.bodies_of(tv_names(p[0]), t, f)
         pl = self.plane_spec(tv_name(p[2]), t) if len(p) > 2 else None
         if not bodies or pl is None:
             self.note(f, "failed", "its bodies could not be found" if not bodies else "its plane could not be found")
@@ -1676,7 +1848,7 @@ class Converter:
     def op_CircularPattern(self, f):
         p = f.params
         t = f.t0
-        bodies = self.bodies_of(tv_names(p[0]), t)
+        bodies = self.bodies_of(tv_names(p[0]), t, f)
         ax = self.axis_struct(p[2], t) if len(p) > 2 else None
         if not bodies or ax is None:
             self.note(f, "failed", "its bodies could not be found" if not bodies else "its axis could not be found")
@@ -1695,7 +1867,7 @@ class Converter:
     def op_LinearPattern(self, f):
         p = f.params
         t = f.t0
-        bodies = self.bodies_of(tv_names(p[0]), t)
+        bodies = self.bodies_of(tv_names(p[0]), t, f)
         if not bodies:
             self.note(f, "failed", "its bodies could not be found")
             return
@@ -1770,7 +1942,7 @@ class Converter:
     def op_Split(self, f):
         p = f.params
         t = f.t0
-        bodies = self.bodies_of(tv_names(p[0]), t)
+        bodies = self.bodies_of(tv_names(p[0]), t, f)
         if not bodies:
             self.note(f, "failed", "its bodies could not be found")
             return
@@ -1791,8 +1963,13 @@ class Converter:
             if pl is not None and isinstance(pl[0], str):
                 tool = {"plane": pl[0]}
                 continue
-            for pid, _k, node, topo in self.R.entities(n, t, ("face",)):
-                tool = {"tool": mm(topo.face_point(node))}
+            for pid, kind, node, topo in self.R.entities(n, t, ("face", "body")):
+                if pid not in self.body:
+                    continue
+                if kind == "body":
+                    tool = {"tool_bodies": [self.body[pid]]}
+                else:
+                    tool = {"tool": {"body": self.body[pid], "point": mm(topo.face_point(node))}}
                 break
         if curves:
             sid = self.sketch_feature_id(sk)
@@ -1927,7 +2104,7 @@ class Converter:
         if not isinstance(measured, dict):
             return measured
         sc = {b["name"]: b for b in measured.get("bodies", [])}
-        new = [pid for pid in self.new_pids(f) if self.body.get(pid) in sc]
+        new = [pid for pid in self.new_pids(f) if self.body.get(pid) in sc and pid not in self.carried]
         names = [self.body[pid] for pid in new]
         if len(new) < 2:
             return measured

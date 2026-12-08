@@ -226,13 +226,14 @@ timeline (which faces it can reference).
 | 0 | list of names | Profiles: sketch regions (name types 19→3) or planar faces to extrude. **(verified)** |
 | 1 | length | Distance (signed; negative = opposite to sketch normal). **(verified against STEP)** |
 | 2 | angle, always 0 | Draft/taper angle **(inferred)** |
-| 3 | empty list | "Up to" target **(inferred)** |
-| 4 | enum 0 | Extent type / direction mode (0 = one-sided distance) **(inferred)** |
+| 3 | list of names | "Up to" target face or vertex. **Only used when param 4 is 1**: a feature switched back to a distance keeps its old target here (Drone Extrusion 19). **(verified)** |
+| 4 | enum 0/1 | Extent type: 0 = distance, 1 = up to the param-3 target. **(verified)** |
 | 5 | enum 0/1/3 | **Boolean mode**: 0 = new body, 1 = union with targets, 3 = subtract from targets (all 3 cuts have negative distance; 2 = intersect, unobserved). **(verified by result bodies)** |
 | 6 | list of names | Target bodies for the boolean (empty when mode 0). |
 | 7, 8 | false | Symmetric / thin-wall flags **(inferred)** |
-| 9, 10 | enum 0 | Second-side extent options **(inferred)** |
-| 11, 13 | length 0 | Second distance / thin-wall thickness **(inferred)** |
+| 9 | enum 0/1 | Second side: 1 = two sides. With param 13 zero the second side mirrors the first, so the extrusion spans twice param 1, centred on the sketch (seven Dashboard extrusions). **(verified by result bodies)** |
+| 10, 11 | enum, length | Start: param 10 = 1 starts the extrusion param 11 along the sketch normal from the sketch plane (Drone Extrusion 19: start 9 mm, distance 5 mm, result 9–14 mm). **(verified)** |
+| 13 | length | Second side's own distance (always 0 in the samples) **(inferred)** |
 | 12, 14 | null | Optional references **(inferred)** |
 
 **`Fillet`** (9 params): 0 = edges (list of names); 3 = radius; 1, 2, 5, 8 =
@@ -315,6 +316,8 @@ PersistedCalls(RowID PK, CallKey BLOB UNIQUE /*msgpack*/, CallData BLOB /*msgpac
   `[0]` and `[1]` evaluate the from/to frames (`CallData[1] = [5, [[origin],[z],[x]]]`);
   call `[2]` moves the bodies and its payload starts with `[[0, [16 floats]]]`, the
   4×4 transform matrix in column-major order (translation in elements 12–14, metres).
+  A move of a construction plane is different: `CallData[2]` is empty and the matrix
+  is in `CallData[3]`, as `[true, [[16 floats], [[242, [false], [true, 0]]]]]`.
 
 Payload of a solid-producing call: `[[sketchFrames…], [[partitionID, result]],
 [[i, 0, [false]]]]`:
@@ -355,6 +358,14 @@ Payload of a solid-producing call: `[[sketchFrames…], [[partitionID, result]],
   *copied*: the copy (a mirror or pattern instance) gets names of its own (the
   entry's created names), and existing names stay with the original only.
   [verified on Mirror, Subtract and Union in Shapr3D's own sample models]
+- **Boolean results in new partitions.** A boolean can write its result to a
+  partition that did not exist before and drop the input's. In the Drone sample,
+  Boolean 07 moves its target from partition 2373 to 2338 and its tool from 2348
+  to 2372. The input's own body name, resolved after the call, says which new
+  partition carries which input.
+- **Every body in one slot.** Newer Union features leave parameters 0 and 1 (target,
+  tools) empty and list all the bodies in parameter 6. The target is the one whose
+  partition the call writes and keeps (its entry's `after` is not `[false]`).
 
 - **Stale generated names.** A feature that is evaluated again (its sketch was
   edited) mints new generated names; references made before still use the old
@@ -400,6 +411,7 @@ HistoryMissingNamedTopologies(HistoryTreeNodeID, NameID, BodyData /*Parasolid*/)
 | 5 | `{"originals":[19,56,156]}` | Merge of several originals (a body after booleans). |
 | 6 | `{"originals":[28]}` | Same entity carried through a modifying feature. |
 | 7 | `{"originals":[],"neighborFaceOriginals0":[27],"neighborFaceOriginals1":[28]}` | **Edge** named by its two adjacent faces. |
+| 8 | `{"weakName":n,"faceNames":[…]}` | **Body** named by a weak name, or failing that by its faces: the body most of the listed faces lie on. |
 | 9 | `{"weakName":34,"corners":[[73,79],…],"unsortedEdges":[],"parentBodyName":80,"originalCenterOfGravity":null}` | Face named by its corner edge-pairs within a body (fallback "weak" name). |
 | 10 | `{"weakName":78,"fins":[{"originalFace":34,"nextFinEdge":83,"prevFinEdge":77},…],"parentBodyName":80,…}` | Edge named by its fins' faces and neighbouring edges. |
 | 11 | `{"bodyID":0,"identifier":94}` | Entity inside an imported body, by Parasolid entity identifier (`null` = the body itself). |
@@ -407,12 +419,13 @@ HistoryMissingNamedTopologies(HistoryTreeNodeID, NameID, BodyData /*Parasolid*/)
 | 16 | `{"kind":3}` | Built-in datum: kind 3/4/5 = the XY/XZ/YZ planes (verified against sketch normals Z/Y/X); 0/1/2 = the X/Y/Z axes (inferred). User construction planes and axes are instead partitions of their own (a sheet), named like any other face. |
 | 17 | `{"sketchPlaneID":3,"sourceTopologyNames":[175]}` | Sketch plane derived from topology. |
 | 18 | `{"callKey":{…},"nameToAnchor":30}` | **Anchored name**: a stable identity for a body (or other object) that survives later edits; `HistoryNameAnchoringPoints` records the feature node that anchored it. Body-level metadata (name, material) is attached to type-18 names. |
-| 19 | `{"wrappedName":1,"kind":k}` | Selection wrapper around another name; k=0 region/face, k=1 plane/face use, k=2 other (inferred). |
+| 19 | `{"wrappedName":1,"kind":k}` | Selection wrapper around another name; k=0 region/face, k=1 plane/face use, k=2 other (inferred). Wrappers nest: a region can sit two deep. |
+| 20 | `{"weakName":n,…,"localCenters":[{"centerOfBBox":{…}}]}` | A piece of a region that later curves cut up, with the centre of its bounding box. |
 | 21 | `{"sketchPlaneID":0,"sourceTopologyName":4}` | Sketch curve projected from model topology ("managed" curve). |
 | 24 | `{"sketchPlaneID":0,"standalonePointID":382}` | Standalone sketch point. |
 | 25 | `{"curveName":38,"pointKind":1,"splineInnerPointIndex":0}` | Point on a sketch curve: kind 0 = start, 1 = end (inferred), spline control point by index. |
 
-Types 8, 12, 14, 15, 20, 22, 23 were not observed.
+Types 12, 14, 15, 22, 23 were not observed.
 
 Resolving a name to geometry means walking this graph down to sketch curves
 and generated entities and matching against the `PersistedCalls` tag↔name
@@ -769,13 +782,35 @@ Curves share `node_id, attributes_groups, owner, next, previous, geometric_owner
 - **ELLIPSE (32)**: `centre:v, normal:v, x_axis:v, major_radius:f, minor_radius:f`
 - **INTERSECTION (38)**: `surface:p[2], chart→CHART, start→LIMIT, end→LIMIT, intersection_data→INTERSECTION_DATA`
 - **B_CURVE (134)**: `nurbs→NURBS_CURVE, data→CURVE_DATA`
+- **TRIMMED_CURVE (133)**: `basis_curve, point_1:v, point_2:v, parm_1:f, parm_2:f`. The basis is a
+  LINE, CIRCLE, ELLIPSE, INTERSECTION, B_CURVE or SP_CURVE; `parm_2 < parm_1` on a circle means
+  the range runs on past the seam (add 2π).
+- **SP_CURVE (137)**: `surface, b_curve→B_CURVE, original, tolerance_to_original:f`. A 2D
+  B-curve in the surface's (u, v) space. **A tolerant edge has no curve of its own**
+  (`EDGE.curve` null: about 6% of the Dashboard sample's edges); its shape is on its fins,
+  as a TRIMMED_CURVE of an SP_CURVE per face. Evaluating it needs the surface's
+  parameterisation (below); a fin on a BLENDED_EDGE surface can use its partner's instead.
 
 Surfaces share the same 7-field prefix, followed by:
 
 - **PLANE (50)**: `pvec:v, normal:v, x_axis:v`
 - **CYLINDER (51)**: `pvec:v, axis:v, radius:f, x_axis:v`
+- **CONE (52)**: `pvec:v, axis:v, radius:f, sin_half_angle:f, cos_half_angle:f, x_axis:v`
 - **SPHERE (53)**: `centre:v, radius:f, axis:v, x_axis:v`
-- **B_SURFACE (124)**: `nurbs→NURBS_SURF, data→SURFACE_DATA`
+- **TORUS (54)**: `centre:v, axis:v, major_radius:f, minor_radius:f, x_axis:v`
+- **B_SURFACE (124)**: `nurbs→NURBS_SURF, data→SURFACE_DATA`. Poles are stored u-major
+  (index `i_u · n_v + i_v`).
+
+Surface parameterisations, with Y = axis × X (for a plane, Y = normal × X) [verified: SP_CURVE
+ends land within 10⁻⁶ m of their vertices on every type below]:
+
+| Surface | (u, v) → point |
+|---|---|
+| PLANE | P + uX + vY |
+| CYLINDER | P + r(X cos u + Y sin u) + vA |
+| CONE | P + (r + v·tan α)(X cos u + Y sin u) + vA |
+| SPHERE | C + r cos v (X cos u + Y sin u) + r sin v A |
+| TORUS | C + (R + r cos v)(X cos u + Y sin u) + r sin v A |
 
 **NURBS_CURVE (136)**: `degree:n, n_vertices:d, vertex_dim:n, n_knots:d (distinct), knot_type:u, periodic:l, closed:l, rational:l, curve_form:u, bspline_vertices→BSPLINE_VERTICES, knot_mult→KNOT_MULT, knots→KNOT_SET`
 

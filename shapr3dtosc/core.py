@@ -143,6 +143,12 @@ class Call:
         self.nid, self.entropy, self.data = nid, entropy, data
         self.entries = []      # (pid, before, after|None, created_tags, created_names, mapping)
         self.matrix = None
+        # a construction plane's move keeps its matrix in the slot after the bodies'
+        moved = data[3] if len(data) > 3 and data[3] and data[3][0] else None
+        if moved and isinstance(moved[1], list) and moved[1]:
+            for m in moved[1][0] if isinstance(moved[1][0], list) else []:
+                if isinstance(m, list) and len(m) == 16 and all(isinstance(x, (int, float)) for x in m):
+                    self.matrix = m
         ok = data[2][0] if len(data) > 2 and data[2] else False
         if not ok:
             return
@@ -415,6 +421,13 @@ class Topo:
             if not pts:
                 return None, False
             return pts, length(sub(pts[0], pts[-1])) < 1e-9
+        if c.name == "TRIMMED_CURVE":
+            # the part between its two points is taken by the fin's own ends
+            basis = n.get(c.get("basis_curve"))
+            if basis is None or basis is c:
+                return None, False
+            pts, closed = self.sample_curve(basis)
+            return pts, closed
         if c.name == "INTERSECTION":
             ch = n.get(c.get("chart"))
             if ch is None:
@@ -430,8 +443,50 @@ class Topo:
         edge = self.n.get(fin.get("edge"))
         vs, ve = self.fin_start(fin), self.fin_end(fin)
         curve = self.n.get(edge.get("curve")) if edge is not None else None
+        if curve is None and edge is not None and vs and ve:
+            pts = self.fin_sp_points(edge, fin)
+            if pts:
+                if length(sub(pts[0], vs)) + length(sub(pts[-1], ve)) > \
+                        length(sub(pts[0], ve)) + length(sub(pts[-1], vs)):
+                    pts = pts[::-1]
+                return [vs] + pts[1:-1] + [ve]
         if curve is None or curve.name == "LINE":
             return [vs, ve] if vs and ve else []
+        basis = self.n.get(curve.get("basis_curve")) if curve.name == "TRIMMED_CURVE" else None
+        if basis is not None and basis.name in ("CIRCLE", "ELLIPSE") and vs and ve:
+            # a trimmed arc: its own parameter range on the circle, run the fin's way
+            ctr, nrm, x = basis["centre"], unit(basis["normal"]), unit(basis["x_axis"])
+            y = cross(nrm, x)
+            a = basis["radius"] if basis.name == "CIRCLE" else basis["major_radius"]
+            b = basis["radius"] if basis.name == "CIRCLE" else basis["minor_radius"]
+            t0, t1 = curve["parm_1"], curve["parm_2"]
+            if t1 < t0 and (t1 + 2 * math.pi - t0) < (t0 - t1):
+                t1 += 2 * math.pi           # the range wraps past the circle's seam
+            k = max(64, int(abs(t1 - t0) / (2 * math.pi) * 720))
+            pts = [add(ctr, add(mul(x, a * math.cos(t0 + (t1 - t0) * i / k)),
+                                mul(y, b * math.sin(t0 + (t1 - t0) * i / k)))) for i in range(k + 1)]
+            if length(sub(pts[0], vs)) > length(sub(pts[0], ve)):
+                pts = pts[::-1]
+            return [vs] + pts[1:-1] + [ve]
+        if curve.name in ("CIRCLE", "ELLIPSE") and vs and ve:
+            # from the end points' own parameters: fixed samples can't follow a short arc of a
+            # very large circle or ellipse
+            ctr, nrm, x = curve["centre"], unit(curve["normal"]), unit(curve["x_axis"])
+            y = cross(nrm, x)
+            a = curve["radius"] if curve.name == "CIRCLE" else curve["major_radius"]
+            b = curve["radius"] if curve.name == "CIRCLE" else curve["minor_radius"]
+
+            def par(q):
+                d = sub(q, ctr)
+                return math.atan2(dot(d, y) / b, dot(d, x) / a)
+            t0, t1 = par(vs), par(ve)
+            fwd = (fin.get("sense", "+") == "+") == (curve.get("sense", "+") == "+")
+            span = (t1 - t0) % (2 * math.pi) if fwd else -((t0 - t1) % (2 * math.pi))
+            if abs(span) < 1e-12:
+                span = 2 * math.pi if fwd else -2 * math.pi
+            k = max(64, int(abs(span) / (2 * math.pi) * 720))
+            return [add(ctr, add(mul(x, a * math.cos(t0 + span * i / k)), mul(y, b * math.sin(t0 + span * i / k))))
+                    for i in range(k + 1)]
         pts, closed = self.sample_curve(curve)
         if not pts:
             return [vs, ve] if vs and ve else []
@@ -441,6 +496,20 @@ class Topo:
         if vs is None or ve is None:
             return pts + ([pts[0]] if closed else [])
         return sub_polyline(pts, closed, vs, ve)
+
+    def fin_sp_points(self, edge, fin):
+        """A tolerant edge has no curve of its own: its shape is on its fins, as curves in
+        the parameter space of each face's surface. The fin's own first, then the others'."""
+        for f in [fin] + [g for g in self.edge_fins(edge) if g is not fin]:
+            c = self.n.get(f.get("curve"))
+            t0 = t1 = None
+            if c is not None and c.name == "TRIMMED_CURVE":
+                c, t0, t1 = self.n.get(c.get("basis_curve")), c["parm_1"], c["parm_2"]
+            if c is not None and c.name == "SP_CURVE":
+                pts = sp_curve_points(self.n, c, t0, t1, 32)
+                if pts:
+                    return pts
+        return None
 
     def edge_point(self, edge):
         fins = self.edge_fins(edge)
@@ -592,6 +661,278 @@ def de_boor(t, p, U, P, rational):
     if rational:
         return (q[0] / q[3], q[1] / q[3], q[2] / q[3])
     return (q[0], q[1], q[2])
+
+
+def _expand_knots(n, knots_p, mult_p):
+    knots = n[knots_p]["knots"]
+    mult = n[mult_p]["mult"]
+    return [k for k, m in zip(knots, mult) for _ in range(m)]
+
+
+def _span(U, deg, nv, t):
+    """The knot span holding t, clamped to the valid range."""
+    lo, hi = deg, nv - 1
+    if t >= U[hi + 1]:
+        return hi
+    if t <= U[lo]:
+        return lo
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if U[mid] <= t:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _basis(U, deg, k, t):
+    """The deg+1 non-zero B-spline basis functions at t in span k."""
+    N = [1.0] + [0.0] * deg
+    left = [0.0] * (deg + 1)
+    right = [0.0] * (deg + 1)
+    for j in range(1, deg + 1):
+        left[j] = t - U[k + 1 - j]
+        right[j] = U[k + j] - t
+        saved = 0.0
+        for r in range(j):
+            den = right[r + 1] + left[j - r]
+            tmp = N[r] / den if den else 0.0
+            N[r] = saved + right[r + 1] * tmp
+            saved = left[j - r] * tmp
+        N[j] = saved
+    return N
+
+
+class Nurbs:
+    """A NURBS curve (any dimension) or surface from its XT node, for evaluation."""
+
+    def __init__(self, n, nb):
+        self.surface = nb.name == "NURBS_SURF"
+        dim = nb["vertex_dim"]
+        self.rational = bool(nb.get("rational"))
+        verts = n[nb["bspline_vertices"]]["vertices"]
+        if self.surface:
+            self.du, self.dv = nb["u_degree"], nb["v_degree"]
+            self.nu, self.nv = nb["n_u_vertices"], nb["n_v_vertices"]
+            self.U = _expand_knots(n, nb["u_knots"], nb["u_knot_mult"])
+            self.V = _expand_knots(n, nb["v_knots"], nb["v_knot_mult"])
+            count = self.nu * self.nv
+            ok = len(self.U) == self.nu + self.du + 1 and len(self.V) == self.nv + self.dv + 1
+        else:
+            self.du, self.nu = nb["degree"], nb["n_vertices"]
+            self.U = _expand_knots(n, nb["knots"], nb["knot_mult"])
+            count = self.nu
+            ok = len(self.U) == self.nu + self.du + 1
+        if not ok or len(verts) < count * dim:
+            raise ValueError("unexpected NURBS layout")
+        self.P = [verts[i * dim:(i + 1) * dim] for i in range(count)]
+        self.dim = dim
+
+    def range(self):
+        return self.U[self.du], self.U[self.nu]
+
+    def _out(self, q):
+        if self.rational:
+            w = q[-1] or 1.0
+            return tuple(x / w for x in q[:-1])
+        return tuple(q)
+
+    def at(self, u, v=None):
+        k = _span(self.U, self.du, self.nu, u)
+        Nu = _basis(self.U, self.du, k, u)
+        q = [0.0] * self.dim
+        if not self.surface:
+            for a in range(self.du + 1):
+                p = self.P[k - self.du + a]
+                for i in range(self.dim):
+                    q[i] += Nu[a] * p[i]
+            return self._out(q)
+        m = _span(self.V, self.dv, self.nv, v)
+        Nv = _basis(self.V, self.dv, m, v)
+        for a in range(self.du + 1):
+            row = (k - self.du + a) * self.nv
+            for b in range(self.dv + 1):
+                w = Nu[a] * Nv[b]
+                p = self.P[row + m - self.dv + b]
+                for i in range(self.dim):
+                    q[i] += w * p[i]
+        return self._out(q)
+
+
+def surface_at(n, s, u, v, _cache={}):
+    """A point on a Parasolid surface from its (u, v) parameters, or None."""
+    name = s.name
+    if name == "PLANE":
+        o, nrm, x = s["pvec"], unit(s["normal"]), unit(s["x_axis"])
+        return add(o, add(mul(x, u), mul(cross(nrm, x), v)))
+    if name in ("CYLINDER", "CONE"):
+        a, x = unit(s["axis"]), unit(s["x_axis"])
+        y = cross(a, x)
+        r = s["radius"]
+        if name == "CONE":
+            r += v * s["sin_half_angle"] / s["cos_half_angle"]
+        ring = add(mul(x, math.cos(u)), mul(y, math.sin(u)))
+        return add(s["pvec"], add(mul(ring, r), mul(a, v)))
+    if name == "SPHERE":
+        a, x = unit(s["axis"]), unit(s["x_axis"])
+        y = cross(a, x)
+        ring = add(mul(x, math.cos(u)), mul(y, math.sin(u)))
+        r = s["radius"]
+        return add(s["centre"], add(mul(ring, r * math.cos(v)), mul(a, r * math.sin(v))))
+    if name == "TORUS":
+        a, x = unit(s["axis"]), unit(s["x_axis"])
+        y = cross(a, x)
+        ring = add(mul(x, math.cos(u)), mul(y, math.sin(u)))
+        R, r = s["major_radius"], s["minor_radius"]
+        return add(s["centre"], add(mul(ring, R + r * math.cos(v)), mul(a, r * math.sin(v))))
+    if name == "B_SURFACE":
+        key = id(s)
+        if key not in _cache:
+            try:
+                _cache[key] = (s, Nurbs(n, n[s["nurbs"]]))
+            except Exception:
+                _cache[key] = (s, None)
+        ev = _cache[key][1]
+        return ev.at(u, v) if ev else None
+    return None
+
+
+def sp_curve_points(n, sp, t0=None, t1=None, count=48):
+    """Points along an SP_CURVE (a 2D B-curve in a surface's parameter space)."""
+    s = n.get(sp.get("surface"))
+    bc = n.get(sp.get("b_curve"))
+    if s is None or bc is None or n.get(bc.get("nurbs")) is None:
+        return None
+    try:
+        c = Nurbs(n, n[bc["nurbs"]])
+    except Exception:
+        return None
+    a, b = c.range()
+    t0 = a if t0 is None else t0
+    t1 = b if t1 is None else t1
+    out = []
+    for i in range(count + 1):
+        uv = c.at(t0 + (t1 - t0) * i / count)
+        p = surface_at(n, s, uv[0], uv[1])
+        if p is None:
+            return None
+        out.append(p)
+    return out
+
+
+def _seg_cross(p, q, r, s):
+    """Where 2D segments pq and rs cross, as (t along pq, u along rs), or None."""
+    d1 = (q[0] - p[0], q[1] - p[1])
+    d2 = (s[0] - r[0], s[1] - r[1])
+    den = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(den) < 1e-30:
+        return None
+    w = (r[0] - p[0], r[1] - p[1])
+    t = (w[0] * d2[1] - w[1] * d2[0]) / den
+    u = (w[0] * d1[1] - w[1] * d1[0]) / den
+    eps = 1e-9
+    if -eps <= t <= 1 + eps and -eps <= u <= 1 + eps:
+        return min(max(t, 0.0), 1.0), min(max(u, 0.0), 1.0)
+    return None
+
+
+def chain_pieces(pieces):
+    """Oriented polylines put in the order where each starts nearest where the one before
+    ends: tried from each piece in turn, the order with the smallest gaps."""
+    def gap(a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+    best = None
+    for i in range(len(pieces)):
+        left = pieces[:i] + pieces[i + 1:]
+        out, total = [pieces[i]], 0.0
+        while left:
+            k = min(range(len(left)), key=lambda k: gap(out[-1][-1], left[k][0]))
+            total += gap(out[-1][-1], left[k][0])
+            out.append(left.pop(k))
+        if best is None or total < best[0]:
+            best = (total, out)
+    return best[1]
+
+
+def is_ring(pl):
+    """A whole circle or closed spline: it ends where it starts, give or take one sample step."""
+    if len(pl) < 3:
+        return False
+    steps = sorted(math.hypot(pl[k][0] - pl[k - 1][0], pl[k][1] - pl[k - 1][1]) for k in range(1, len(pl)))
+    return math.hypot(pl[0][0] - pl[-1][0], pl[0][1] - pl[-1][1]) <= 1.5 * steps[len(steps) // 2]
+
+
+def _ring_from(ring, k, pt):
+    """A closed polyline as one run from pt, after point k-1, all the way round back to pt."""
+    n = len(ring)
+    return [pt] + [ring[(k + m) % n] for m in range(n)] + [pt]
+
+
+def trim_at_meeting(a, b, a_ring=False, b_ring=False):
+    """Two consecutive pieces of a sketch loop, each cut back to where they meet: where they
+    cross nearest the join, else at their closest sample points. A line is sampled at its two
+    ends only, so closest samples alone can't cut back one that runs on past its neighbour.
+    A ring (a whole circle) crosses its neighbour twice and where its samples start means
+    nothing, so the open piece alone says which crossing is the join: `b_ring` is then run
+    from there all the way round, for the next join to cut, and `a_ring` (such a run, met
+    again) only gives up its end. Two rings meeting keep their closest samples."""
+    if a_ring and b_ring:
+        dd, ia, ib = min((((x[0] - y[0]) ** 2 + (x[1] - y[1]) ** 2), ia, ib)
+                         for ia, x in enumerate(a) for ib, y in enumerate(b))
+        return a[:ia + 1], b[ib:]
+    # a's first point and b's last are joins with the pieces either side, not this one
+    ra = range(1 if len(a) > 1 else 0, len(a))
+    rb = range(0, len(b) - 1 if len(b) > 1 else len(b))
+    dd, ia, ib = min((((a[ia][0] - b[ib][0]) ** 2 + (a[ia][1] - b[ib][1]) ** 2), ia, ib)
+                     for ia in ra for ib in rb)
+    if dd > 1e-10 and len(a) > 1 and len(b) > 1:   # more than 10 µm apart: not touching
+        def cum(pl):
+            out = [0.0]
+            for k in range(1, len(pl)):
+                out.append(out[-1] + math.hypot(pl[k][0] - pl[k - 1][0], pl[k][1] - pl[k - 1][1]))
+            return out
+        La, Lb = cum(a), cum(b)
+        nb = len(b) if b_ring else len(b) - 1        # a ring's closing segment counts too
+        best = None
+        for i in range(len(a) - 1):
+            p, q = a[i], a[i + 1]
+            for j in range(nb):
+                r, s_ = b[j], b[(j + 1) % len(b)]
+                if max(p[0], q[0]) < min(r[0], s_[0]) or max(r[0], s_[0]) < min(p[0], q[0]) or \
+                        max(p[1], q[1]) < min(r[1], s_[1]) or max(r[1], s_[1]) < min(p[1], q[1]):
+                    continue
+                x = _seg_cross(p, q, r, s_)
+                if x is None:
+                    continue
+                t, u = x
+                score = 0.0 if a_ring else La[-1] - (La[i] + t * (La[i + 1] - La[i]))
+                if not b_ring:
+                    score += Lb[j] + u * (Lb[j + 1] - Lb[j])
+                if best is None or score < best[0]:
+                    best = (score, i, j, (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+        if best is not None:
+            _s, i, j, pt = best
+            return a[:i + 1] + [pt], (_ring_from(b, j + 1, pt) if b_ring else [pt] + b[j + 1:])
+    if b_ring:
+        return a[:ia + 1], _ring_from(b, ib + 1, b[ib])
+    return a[:ia + 1], b[ib:]
+
+
+def trim_loop(segs):
+    """A loop's pieces, in order, each cut back to where it meets the next."""
+    rings = [is_ring(sg) for sg in segs]
+    if len(segs) < 2:
+        return segs
+    if rings[0] and not all(rings):
+        k = rings.index(False)                       # start at an open piece
+        segs, rings = segs[k:] + segs[:k], rings[k:] + rings[:k]
+    cut = [list(sg) for sg in segs]
+    n = len(cut)
+    every = all(rings)
+    for i in range(n):
+        j = (i + 1) % n
+        cut[i], cut[j] = trim_at_meeting(cut[i], cut[j], rings[i] or every, rings[j] or every)
+    return cut
 
 
 def sub_polyline(pts, closed, s, e):
@@ -953,6 +1294,16 @@ class Resolver:
             out = set()
             for o in j.get("originals", []):
                 out |= r(o)
+            return out
+        if ty == 8:
+            # a body, by a weak name and the names of its faces: when the weak name no longer
+            # leads anywhere (the body moved to another partition), the faces still do
+            out = r(j["weakName"]) if j.get("weakName") is not None else set()
+            if not out:
+                count = collections.Counter(pid for n in j.get("faceNames", []) for pid, _tag in r(n))
+                if count:
+                    top = max(count.values())
+                    out = {(pid, 0) for pid, c in count.items() if c == top}
             return out
         if ty == 18:
             return r(j["nameToAnchor"])
