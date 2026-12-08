@@ -683,7 +683,7 @@ class Converter:
         loops = [j.get("fins", [])] + [lp if isinstance(lp, list) else [lp] for lp in j.get("finsOfInnerLoops", [])]
         polys = []
         for fins in loops:
-            segs, free = [], []
+            segs, free, missing = [], {}, 0
             for fin in fins:
                 for oe in fin.get("originalEdgesWithSense", []):
                     n = oe.get("originalEdgeOrCurve")
@@ -691,27 +691,43 @@ class Converter:
                     d = sk["curves"].get(j2.get("curveID"), (None,))[0] if t2 == 2 else None
                     pts = sketch_curve_points(d) if d else None
                     if not pts and t2 != 2 and t is not None:
-                        # an edge: its direction relative to the loop is settled below
-                        ents = self.R.entities(n, t, ("edge",))
-                        fins_ = ents[0][3].edge_fins(ents[0][2]) if ents else []
-                        pl = ents[0][3].fin_polyline(fins_[0]) if fins_ else []
-                        pts = [(dot(sub(q, sk["C"]), sk["U"]), dot(sub(q, sk["C"]), sk["V"])) for q in pl]
-                        if pts:
-                            free.append(len(segs))
-                            segs.append(pts)
+                        # an edge: which one, and its direction, are settled below (a name
+                        # can stand for several pieces of one curve, each a fin of the loop)
+                        cands = []
+                        for _pid, _k, e, topo in self.R.entities(n, t, ("edge",)):
+                            fins_ = topo.edge_fins(e)
+                            pl = topo.fin_polyline(fins_[0]) if fins_ else []
+                            pts = [(dot(sub(q, sk["C"]), sk["U"]), dot(sub(q, sk["C"]), sk["V"])) for q in pl]
+                            if pts:
+                                cands.append(pts)
+                        if cands:
+                            free[len(segs)] = cands
+                            segs.append(cands[0])
                             continue
+                    if not pts and t2 == 2 and j2.get("curveID") not in sk["curves"]:
+                        # a curve deleted when the sketch was edited later: the neighbours
+                        # are joined straight across instead
+                        missing += 1
+                        continue
                     if not pts:
                         return None
                     segs.append(pts if oe.get("sense", True) else pts[::-1])
-            for i in free:
-                # run the edge from the end of the piece before it
+            if missing and len(segs) < 2:
+                return None
+            used = set()
+
+            def gap(a, b):
+                return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+            for i, cands in free.items():
+                # the piece that meets the end of the one before it, run from there
                 prev = segs[i - 1] if len(segs) > 1 else None
-                if prev is not None:
-                    e = prev[-1]
-                    d0 = (segs[i][0][0] - e[0]) ** 2 + (segs[i][0][1] - e[1]) ** 2
-                    d1 = (segs[i][-1][0] - e[0]) ** 2 + (segs[i][-1][1] - e[1]) ** 2
-                    if d1 < d0:
-                        segs[i] = segs[i][::-1]
+                if prev is None:
+                    continue
+                e = prev[-1]
+                pts = min([c for c in cands if id(c) not in used] or cands,
+                          key=lambda c: min(gap(c[0], e), gap(c[-1], e)))
+                used.add(id(pts))
+                segs[i] = pts[::-1] if gap(pts[-1], e) < gap(pts[0], e) else pts
             if len(segs) > 1:
                 cut = [list(sg) for sg in segs]
                 for i in range(len(segs)):

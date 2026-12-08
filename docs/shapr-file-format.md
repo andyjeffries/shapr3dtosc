@@ -363,7 +363,13 @@ Payload of a solid-producing call: `[[sketchFrames…], [[partitionID, result]],
   are made from the same sketch curves.
 - **Body edges in sketch regions.** A region (type 3) may name a body edge (type 7)
   among its fins: Shapr3D cuts a sketch's regions with model edges that lie in
-  the sketch plane.
+  the sketch plane. One edge name can stand for several pieces of one curve (the
+  edge was split), and then the region lists it once per piece: which piece each
+  fin means follows from where the fin before it ends.
+- **Stale regions.** A feature can keep a region name from before its sketch was
+  edited, and that region can name a curve the edit deleted (no `SketchCurves`
+  row). Shapr3D still extrudes the area: the region's remaining curves bound it,
+  with the deleted curve's gap closed by the curves around it now.
 
 For an importer this table is optional; it is what lets Shapr3D re-attach names
 to geometry without a full regeneration.
