@@ -1873,11 +1873,15 @@ class Converter:
             else:
                 faces += self.R.entities(n, t, ("face",))
         if faces and not regions:
-            pid, _k, node, topo = faces[0]
-            frag = {"face": mm(topo.face_point(node))}
-            if pid in self.body:
-                frag["face_body"] = self.body[pid]
-            return [frag]
+            # a face split in two (by a Split Body) keeps one name for both halves: try each
+            out = []
+            for pid, _k, node, topo in faces:
+                frag = {"face": mm(topo.face_point(node))}
+                if pid in self.body:
+                    frag["face_body"] = self.body[pid]
+                if frag not in out:
+                    out.append(frag)
+            return out
         if sk is None or not sk.get("done"):
             return []
         out = []
@@ -1907,7 +1911,7 @@ class Converter:
                 if os.environ.get("SHAPR3DTOSC_DEBUG"):
                     print(f"  {f.name} variant {json.dumps([x['params'] for x in steps])[:300]}: "
                           f"{'ok' if ok else (_err or {}).get('error', '')[:200]}", file=sys.stderr)
-                if ok and not self.problems(f, res[-1], []):
+                if ok and not self.problems(f, res[-1], [], steps):
                     first_ok = steps
                     break
                 if ok and first_ok is None:
@@ -2005,17 +2009,26 @@ class Converter:
         p = f.params
         t = f.t0
         tools = self.bodies_of(tv_names(p[1]), t, f)
-        targets = [b for b in self.bodies_of(tv_names(p[0]), t, f) if b not in tools]
+        named = self.bodies_of(tv_names(p[0]), t, f)
+        # the bodies the call keeps: a name of a split body's pieces leads to all of them
+        kept = {e[0] for c in f.calls for e in c.entries if e[2] is not None}
+        keeps = {self.body[pid] for pid in kept if pid in self.body}
+        if len(named) > 1 and keeps & set(named):
+            targets = [b for b in named if b in keeps]
+            tools = [b for b in tools if b not in targets]
+        else:
+            targets = [b for b in named if b not in tools]
         if not targets and not tools and len(p) > 6:
             # newer files list every body in one slot: the target is the one the call keeps
-            kept = {e[0] for c in f.calls for e in c.entries if e[2] is not None}
             for n in tv_names(p[6]):
                 for b in self.bodies_of([n], t, f):
                     pids = {pid for pid, *_ in self.R.entities(n, t, ("body", "face", "edge"))}
-                    (targets if pids & kept and not targets else tools).append(b)
-            tools = [b for b in tools if b not in targets]
+                    # a name may lead to several bodies (the halves of a split): the kept one is the target
+                    (targets if pids & kept and not targets and (b in keeps or not keeps) else tools).append(b)
+            tools = [b for b in dict.fromkeys(tools) if b not in targets]
         if not targets and len(tools) > 1:
-            targets, tools = tools[:1], tools[1:]
+            pick = next((b for b in tools if b in keeps), tools[0])
+            targets, tools = [pick], [b for b in tools if b != pick]
         if not targets or not tools:
             self.note(f, "failed", "its bodies could not be found")
             return
@@ -2505,34 +2518,58 @@ class Converter:
                    and self.body.get(e[0]) in sc][:1] + new
             new = list(dict.fromkeys(new))
         names = [self.body[pid] for pid in new]
-        if len(new) < 2:
+        # pieces SolidCraft made beyond those it was given names for (a split into three)
+        unnamed = [pid for pid in self.new_pids(f) if pid not in self.body and pid not in self.carried]
+        known = set(self.body.values())
+        extra = [n for n in sc if n not in known] if unnamed else []
+        if len(new) + len(unnamed if extra else []) < 2:
             return measured
         want = {}
-        for pid in new:
+        for pid in new + unnamed:
             after = [e[2] for c in f.calls for e in c.entries if e[0] == pid and e[2] is not None][-1]
             bb = self.parts[pid].at(after).body_bbox()
             if bb is None:
+                if pid in unnamed:
+                    continue
                 return measured
             want[pid] = mm(bb[0], 3) + mm(bb[1], 3)
-        pairs = sorted((sum(abs(a - b) for a, b in zip(want[pid], sc[n]["bbox"]["min"] + sc[n]["bbox"]["max"])),
-                        pid, n) for pid in new for n in names)
+
+        def dist(pid, n):
+            return sum(abs(a - b) for a, b in zip(want[pid], sc[n]["bbox"]["min"] + sc[n]["bbox"]["max"]))
+        pairs = sorted((dist(pid, n), pid, n) for pid in want for n in names + extra
+                       if n in names or dist(pid, n) < 1 + 0.05 * sum(abs(want[pid][k + 3] - want[pid][k])
+                                                                      for k in range(3)))
         holder, used = {}, set()
         for _d, pid, n in pairs:
             if pid not in holder and n not in used:
                 holder[pid] = n
                 used.add(n)
-        moves = [(holder[pid], self.body[pid]) for pid in new if holder[pid] != self.body[pid]]
+        if any(pid not in holder for pid in new):
+            # a named piece left without a body: match only those, as SolidCraft named them
+            holder, used = {}, set()
+            for _d, pid, n in pairs:
+                if pid in new and n in names and pid not in holder and n not in used:
+                    holder[pid] = n
+                    used.add(n)
+        named = [pid for pid in unnamed if pid in holder]
+        for pid in named:
+            self.sc_body_name(pid)
+        moves = [(holder[pid], self.body[pid]) for pid in holder if holder[pid] != self.body[pid]]
         if not moves:
             return measured
         steps = [step("body.rename", {"body": a, "name": f"__shapr3dtosc_{i}"}) for i, (a, _b) in enumerate(moves)]
         steps += [step("body.rename", {"body": f"__shapr3dtosc_{i}", "name": b}) for i, (_a, b) in enumerate(moves)]
         ok, res, _err, _dropped = self.sc.commit(steps + self.measure_step())
+        if not ok:
+            for pid in named:
+                self.used_names.discard(self.body.pop(pid))
         return res[-1] if ok else measured
 
-    def problems(self, f, measured, soft=None):
+    def problems(self, f, measured, soft=None, pre=()):
         """Differences between SolidCraft's result and Shapr3D's. Shapr3D's extent is taken from
         its edges, so a body with curved faces may reach further; when SolidCraft's box only
-        encloses Shapr3D's, with the same face count, that goes to `soft` instead."""
+        encloses Shapr3D's, with the same face count and its edges inside Shapr3D's, that goes to
+        `soft` instead. `pre`: the steps that make the result when it is not committed."""
         if not isinstance(measured, dict):
             return []
         sc = {b["name"]: b for b in measured.get("bodies", [])}
@@ -2560,6 +2597,15 @@ class Converter:
                 curved = any((topo.surface(fc) is None or topo.surface(fc).name != "PLANE")
                              for fc in topo.faces.values())
                 if err > 0.01 and encloses and curved and not faces_differ and soft is not None:
+                    # its curved faces may bulge past Shapr3D's edges, but its own edges may not
+                    # (Shapr3D's are sampled, so may fall a little inside their curves)
+                    ext = self.edge_extent(b["name"], pre)
+                    tol = max(0.05, 0.005 * length(sub(want[1], want[0])))
+                    if ext and any(ext[0][k] < want[0][k] - tol or ext[1][k] > want[1][k] + tol
+                                   for k in range(3)):
+                        problems.append(f"{self.body[pid]} bbox {got} differs from Shapr3D's {want} "
+                                        f"(its edges reach {ext})")
+                        continue
                     soft.append(f"{self.body[pid]} bbox {got} reaches past Shapr3D's edges {want} "
                                 "(its curved faces may account for it)")
                 elif err > 0.01:
@@ -2567,6 +2613,35 @@ class Converter:
                 elif faces_differ:
                     problems.append(f"{self.body[pid]} has {b.get('faces')} faces, Shapr3D {len(topo.faces)}")
         return problems
+
+    def edge_extent(self, body, pre=()):
+        """The box of a SolidCraft body's edges (their ends and middles), after `pre`. Seams are
+        left out: one face on both sides, named without a `|`, or two pieces of one face a
+        split cut apart (`A#1|A#2`, `A@F53.1#[..]|A@F53.1#[..]`), rejoined or not. Parasolid
+        has neither, and both run out to where the face bulges furthest."""
+        ok, res, _err = self.sc.probe([{"command": x["command"], "params": x["params"]} for x in pre] +
+                                      [{"command": "model.edges", "params": {"body": body}}])
+        if not ok or not res:
+            return None
+        r = res[-1]
+        edges = r.get("edges") if isinstance(r, dict) else (r[0].get("edges") if r else None)
+        def seam(name):
+            sides, depth, cur = [], 0, ""
+            for ch in str(name):
+                depth += (ch in "([") - (ch in ")]")
+                if ch == "|" and depth == 0:
+                    sides.append(cur)
+                    cur = ""
+                else:
+                    cur += ch
+            sides.append(cur)
+            # the face each side was cut from: what comes before its split marks
+            return len({x.split("#")[0] for x in sides}) == 1
+        pts = [e[k] for e in edges or [] if not seam(e.get("name", "a|b"))
+               for k in ("start", "end", "mid") if e.get(k)]
+        if not pts:
+            return None
+        return [[min(q[k] for q in pts) for k in range(3)], [max(q[k] for q in pts) for k in range(3)]]
 
     # .. finish
     def finish(self):
