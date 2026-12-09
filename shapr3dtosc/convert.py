@@ -213,6 +213,8 @@ class Converter:
         self.used_names = set()
         self.sketches = {}      # Shapr SketchID -> info dict
         self.report = []        # (feature, status, detail)
+        self.edge_src = {}      # edge pick (mm) -> (topology, edge) it was taken from
+        self.fitted_last = None  # (feature, mark before, mark after, steps at full size) of the last fitted blend
         self.load_sketch_tables()
 
     # -- helpers
@@ -1226,7 +1228,8 @@ class Converter:
             v = {k: x for k, x in v.items() if x is not None}
             ok, res, err, _dropped = self.sc.commit(pre + [step("solid.extrude", v)] + self.measure_step())
             if os.environ.get("SHAPR3DTOSC_DEBUG"):
-                warn(f"{f.name}: variant {json.dumps(v.get('profiles'))[:600]} -> "
+                warn(f"{f.name}: variant {json.dumps(v.get('profiles'))[:600]}"
+                     f"{' after ' + json.dumps([x['params'] for x in pre])[:1500] if pre else ''} -> "
                      f"{'ok' if ok else (err or {}).get('error')}")
             if not ok and "pick the same profile" in str((err or {}).get("error")) and \
                     isinstance(v.get("profiles"), list):
@@ -1339,7 +1342,36 @@ class Converter:
                     p = topo.edge_point(e)
                     if p is not None and mm(p) not in by_body.get(pid, []):
                         by_body.setdefault(pid, []).append(mm(p))
+                        self.edge_src[tuple(mm(p))] = (topo, e)
         return by_body
+
+    def commit_blend(self, steps):
+        """Commit blend steps (with a measure); a pick SolidCraft finds where edges meet (it
+        splits the edge there, Shapr3D does not) is moved a third of the way along Shapr3D's edge
+        and tried again. Returns the steps used and sc.commit's (ok, results, error, dropped)."""
+        out = self.sc.commit(steps + self.measure_step())
+        for _ in range(4):
+            m = None if out[0] else re.search(r"\[([-0-9.e]+), ([-0-9.e]+), ([-0-9.e]+)\] is where \d+ edges meet",
+                                              str((out[2] or {}).get("error", "")))
+            if not m:
+                break
+            q = [float(x) for x in m.groups()]
+            src = next((v for k, v in self.edge_src.items() if max(abs(a - b) for a, b in zip(k, q)) < 1e-5), None)
+            p = src and src[0].edge_point(src[1], 1 / 3)
+            if not p:
+                break
+            moved = False
+            alt = []
+            for st in steps:
+                es = [list(mm(p)) if isinstance(e, (list, tuple)) and len(e) == 3
+                      and max(abs(a - b) for a, b in zip(e, q)) < 1e-5 else e for e in st["params"].get("edges", [])]
+                moved |= es != st["params"].get("edges", [])
+                alt.append(dict(st, params=dict(st["params"], edges=es)) if "edges" in st["params"] else st)
+            if not moved:
+                break
+            steps = alt
+            out = self.sc.commit(steps + self.measure_step())
+        return steps, out
 
     def op_Fillet(self, f):
         p = f.params
@@ -1353,7 +1385,7 @@ class Converter:
         if not steps:
             self.note(f, "failed", "none of its edges could be found")
             return
-        ok, res, err, dropped = self.sc.commit(steps + self.measure_step())
+        steps, (ok, res, err, dropped) = self.commit_blend(steps)
         if not ok and "tangent_chain: false" in str((err or {}).get("error")):
             # SolidCraft followed the edges' tangent chain further than Shapr3D did
             alt = [dict(s, params=dict(s["params"], tangent_chain=False)) for s in steps]
@@ -1362,10 +1394,15 @@ class Converter:
                 ok, res, err, dropped, steps = ok2, res2, err2, dropped2, alt
             else:
                 steps = alt
+        fitted = None
         if not ok and self.blend_refused(err):
-            steps = self.fitted_blend(f, steps, "radius", err)
-            if steps is not None:
+            fitted = self.fitted_blend(f, steps, "radius", err)
+            if fitted is not None:
+                m0 = self.sc.mark()
+                steps = fitted[0]
                 ok, res, err, dropped = self.sc.commit(steps + self.measure_step())
+                if ok:
+                    self.fitted_last = (f, m0, self.sc.mark(), steps[:fitted[1]])
         for s, e in dropped:
             if not benign_drop(e):
                 self.note(f, "dropped", f"{s.get('note') or s['command']}: {e}")
@@ -1386,55 +1423,89 @@ class Converter:
         return "blend failed" in e or "larger than the faces" in e
 
     def fitted_blend(self, f, steps, key, err):
-        """The steps with every blend made the largest size (within BLEND_SHRINK of Shapr3D's)
-        that SolidCraft builds; None when even the smallest allowed one fails."""
+        """(steps, n): the steps with every blend made the largest size (down to half of Shapr3D's)
+        that SolidCraft builds, each refused edge sized on its own, the first n those left at full
+        size; None when one fails even at half."""
         def run(st):
-            ok, _r, _e = self.sc.probe([{"command": x["command"], "params": x["params"]} for x in st])
-            return ok
+            return self.sc.probe([{"command": x["command"], "params": x["params"]} for x in st])
         # the edges that fit at full size stay at it; only the others are made smaller
         full, rest = [], []
         for s in steps:
             edges = s["params"].get("edges") or []
             good = []
             for e in edges:
-                if len(edges) > 1 and run(full + [dict(s, params=dict(s["params"], edges=good + [e]))]):
+                if len(edges) > 1 and run(full + [dict(s, params=dict(s["params"], edges=good + [e]))])[0]:
                     good.append(e)
             if good:
                 full.append(dict(s, params=dict(s["params"], edges=good)))
             bad = [e for e in edges if e not in good]
-            if bad:
-                rest.append(dict(s, params=dict(s["params"], edges=bad,
-                                                name=f"{s['params'].get('name', f.name)} (fitted)" if good else
-                                                s["params"].get("name", f.name))))
+            for i, e in enumerate(bad):
+                name = s["params"].get("name", f.name)
+                rest.append(dict(s, params=dict(s["params"], edges=[e],
+                                                name=f"{name} (fitted{'' if i == 0 else f' {i + 1}'})"
+                                                if good or i else name)))
+        out = list(full)
+        for s in rest:
+            want = s["params"][key]
 
-        def scaled(k):
-            return full + [dict(s, params=dict(s["params"], **{key: clean(s["params"][key] * k, 6)})) for s in rest]
+            def sized(k):
+                return dict(s, params=dict(s["params"], **{key: clean(want * k, 6)}))
 
-        def works(k):
-            return run(scaled(k))
-        lo, hi = 1 - self.BLEND_SHRINK, 1.0
-        if not works(lo):
-            # SolidCraft may say how large it can make it: closer to Shapr3D's than no blend
-            msg = str((err or {}).get("error", ""))
-            m = re.search(r"builds at a radius of ([0-9.]+) mm", msg)
-            want = rest[0]["params"].get(key) if rest else None
-            if m and want:
-                k = float(m.group(1)) * 0.999 / want
-                if not (0.5 <= k < lo and works(k)):
+            def works(k):
+                return run(out + [sized(k)])[0]
+            lo, hi = 1 - self.BLEND_SHRINK, 1.0
+            if not works(lo):
+                # SolidCraft may say how large it can make it: closer to Shapr3D's than no blend
+                msg = str((run(out + [s])[2] or {}).get("error", ""))
+                m = re.search(r"builds at a radius of ([0-9.]+) mm", msg)
+                k = float(m.group(1)) * 0.999 / want if m and want else None
+                if k is not None and 0.5 <= k < lo and works(k):
+                    lo = hi = k
+                elif works(0.5):  # no size offered: search down to half of Shapr3D's
+                    lo, hi = 0.5, lo
+                else:
                     return None
-                lo = hi = k
-            elif "the blend failed" in msg and works(0.5):
-                # the kernel gave up with no size to offer: search down to half of Shapr3D's
-                lo, hi = 0.5, lo
-            else:
-                return None
-        for _ in range(6 if hi > lo else 0):
-            mid = (lo + hi) / 2
-            lo, hi = (mid, hi) if works(mid) else (lo, mid)
-        out = scaled(lo)
+            for _ in range(6 if hi > lo else 0):
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if works(mid) else (lo, mid)
+            out.append(sized(lo))
         sizes = ", ".join(f"{x['params'][key]} mm" for x in out[len(full):])
         self.note(f, "note", f"made at {sizes}, the largest SolidCraft fits: {(err or {}).get('error', '?')[:160]}")
-        return out
+        return out, len(full)
+
+    def without_fitted(self, f, variants):
+        """When none of `variants` builds right after a blend was made smaller than Shapr3D's, the
+        sliver of face that smaller blend leaves can be what they trip on (a shell cannot offset
+        it): the smaller blends are taken out again and the first variant that then builds is
+        committed. True when one was; otherwise the model is as it was."""
+        last = self.fitted_last
+        if not last or last[2] != self.sc.mark():
+            return False
+
+        def builds(st):
+            return self.sc.probe([{"command": x["command"], "params": x["params"]} for x in st])[0]
+        if any(builds(v) for v in variants):
+            return False
+        g, m0, m1, full = last
+        tail = self.sc.script[m0[1]:]
+        self.sc.reset(m0)
+        if not full or self.sc.commit(full)[0]:
+            for v in variants:
+                if builds(v):
+                    res = self.commit(f, v + self.measure_step())
+                    if res is not None:
+                        self.check(f, res[-1])
+                        made = [i for i, r in enumerate(self.report) if r[0] == g.name and r[2].startswith("made at ")]
+                        if made:
+                            del self.report[made[-1]]
+                        self.note(g, "note", f"made without the edges SolidCraft only fits smaller: "
+                                             f"with them {f.name} fails")
+                        self.fitted_last = None
+                        return True
+        self.sc.reset(m0)
+        self.sc.script += tail
+        self.sc.ck = m1[0]
+        return False
 
     def op_Chamfer(self, f):
         p = f.params
@@ -1464,9 +1535,14 @@ class Converter:
         if not steps:
             self.note(f, "failed", "none of its edges could be found")
             return
-        res = self.commit(f, steps + self.measure_step())
-        if res is not None:
-            self.check(f, res[-1])
+        steps, (ok, res, err, dropped) = self.commit_blend(steps)
+        for s, e in dropped:
+            if not benign_drop(e):
+                self.note(f, "dropped", f"{s.get('note') or s['command']}: {e}")
+        if not ok:
+            self.note(f, "failed", (err or {}).get("error", "?"))
+            return
+        self.check(f, res[-1])
 
     # .. faces
     def op_OffsetFace(self, f):
@@ -2140,7 +2216,8 @@ class Converter:
         matched = None if ok else self.rematched(err, ents)
         if matched:
             variants += shells(matched)
-        self.try_variants(f, variants)
+        if not self.without_fitted(f, variants):
+            self.try_variants(f, variants)
 
     def sketch_feature_id(self, sk):
         ok, res, _err = self.sc.probe([{"command": "sketch.inspect", "params": {"sketch": sk["sc_name"]}}])

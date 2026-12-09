@@ -511,11 +511,12 @@ class Topo:
                     return pts
         return None
 
-    def edge_point(self, edge):
+    def edge_point(self, edge, frac=0.5):
+        """The point `frac` of the way along the edge (its middle by default)."""
         fins = self.edge_fins(edge)
         if not fins:
             return None
-        return polyline_mid(self.fin_polyline(fins[0]))
+        return polyline_mid(self.fin_polyline(fins[0]), frac=frac)
 
     def loop_polyline(self, loop):
         out = []
@@ -967,12 +968,13 @@ def polyline_length(pl):
     return sum(length(sub(pl[i + 1], pl[i])) for i in range(len(pl) - 1))
 
 
-def polyline_mid(pl, with_tangent=False):
+def polyline_mid(pl, with_tangent=False, frac=0.5):
+    """The point `frac` of the way along the polyline (its middle by default)."""
     if not pl:
         return (None, None) if with_tangent else None
     if len(pl) == 1:
         return (pl[0], (1, 0, 0)) if with_tangent else pl[0]
-    half = polyline_length(pl) / 2
+    half = polyline_length(pl) * frac
     acc = 0.0
     for i in range(len(pl) - 1):
         seg = length(sub(pl[i + 1], pl[i]))
